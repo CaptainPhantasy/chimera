@@ -70,12 +70,31 @@ fn expire(row:&mut PendingAction) {
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
     pub read_only: bool,
-    /// none disables tools, low reviews every action, medium reviews mutations.
+    /// none disables tools, low reviews every action, medium reviews file
+    /// changes and commands, edits lets file changes run, high also lets
+    /// sandboxed commands run.
     pub autonomy: String,
     pub disabled_tools: BTreeSet<String>,
 }
 impl Default for ProjectPolicy {
     fn default()->Self {Self {read_only:false,autonomy:"medium".into(),disabled_tools:BTreeSet::new()}}
+}
+/// From most to least review. `edits` and `high` let work inside the
+/// project run without a prompt; deny rules, read-only and the sandbox still apply.
+pub const AUTONOMY_LEVELS:[&str;5]=["none","low","medium","edits","high"];
+
+/// True when this autonomy level lets the tool run without asking. Only the
+/// built-in tools that stay inside the project qualify: file changes are
+/// limited to the project and keep recoverable originals, and `bash` always
+/// runs in the operating-system sandbox with no network. Anything that
+/// reaches outside (external tool servers, browser, devices, notifications,
+/// command environments) is still reviewed at every level.
+pub fn runs_without_review(autonomy:&str,tool:&str)->bool {
+    match autonomy {
+        "edits"=>matches!(tool,"write_file"|"edit_file"),
+        "high"=>matches!(tool,"write_file"|"edit_file"|"bash"),
+        _=>false,
+    }
 }
 pub struct PolicyStore {records:ProjectRecords}
 impl PolicyStore {
@@ -92,7 +111,7 @@ impl PolicyStore {
         let mut policy=self.get()?;
         if let Some(loaded)=crate::policy_file::load(self.records.root())? {
             policy.read_only|=loaded.file.read_only;
-            if loaded.file.review==crate::policy_file::Review::Everything && policy.autonomy=="medium" {policy.autonomy="low".into();}
+            if loaded.file.review==crate::policy_file::Review::Everything && policy.autonomy!="none" {policy.autonomy="low".into();}
             policy.disabled_tools.extend(loaded.file.disabled_tools.iter().cloned());
         }
         Ok(policy)
@@ -106,7 +125,7 @@ impl PolicyStore {
     }
 }
 fn validate(policy:&ProjectPolicy)->Result<()> {
-    anyhow::ensure!(matches!(policy.autonomy.as_str(),"none"|"low"|"medium"),"autonomy must be none, low or medium; automatic approval of mutations is unavailable");
+    anyhow::ensure!(AUTONOMY_LEVELS.contains(&policy.autonomy.as_str()),"autonomy must be none, low, medium, edits or high");
     anyhow::ensure!(policy.disabled_tools.len()<=256 && policy.disabled_tools.iter().all(|n|!n.is_empty()&&n.len()<=128),"invalid disabled tool list");
     Ok(())
 }
@@ -173,6 +192,11 @@ pub fn display_value(mut value: serde_json::Value) -> serde_json::Value {
         second.change(|p|{p.disabled_tools.insert("read_file".into());Ok(())}).unwrap();assert!(first.check("read_file",true).is_err());
         second.change(|p|{p.read_only=true;Ok(())}).unwrap();assert!(first.check("write_file",false).is_err());
         assert!(second.change(|p|{p.autonomy="full".into();Ok(())}).is_err());assert_eq!(first.get().unwrap().autonomy,"low");
+        for level in ["edits","high"] {second.change(|p|{p.autonomy=level.into();Ok(())}).unwrap();assert!(!first.check("glob",true).unwrap());}
+        assert!(runs_without_review("edits","edit_file") && !runs_without_review("edits","bash"));
+        assert!(runs_without_review("high","bash") && !runs_without_review("high","mcp_server_start") && !runs_without_review("high","world_exec"));
+        assert!(!runs_without_review("medium","write_file") && !runs_without_review("low","write_file"));
+        second.change(|p|{p.autonomy="low".into();Ok(())}).unwrap();
     }
     #[test] fn overlay_policy_change_path_round_trips_and_stays_validated() {
         let root=root();let screen=PolicyStore::new(root.clone());let later=PolicyStore::new(root);

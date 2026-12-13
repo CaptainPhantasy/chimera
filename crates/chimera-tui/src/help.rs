@@ -29,6 +29,10 @@ const CONTROLS: &[(&str, &str)] = &[
     ),
     ("/rewind", "restore files edited by earlier turns"),
     ("/permissions", "review and change project permissions"),
+    (
+        "/auto [LEVEL]",
+        "run edits (edits) or edits and commands (high) unasked",
+    ),
     ("/memory /remember", "browse, edit or save project facts"),
     ("/skills [NAME]", "list, capture or run saved procedures"),
     ("/mcp", "external tool connections for chat"),

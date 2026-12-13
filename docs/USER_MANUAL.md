@@ -196,7 +196,7 @@ A conversation can hold at most 4 MiB of saved text or 4,096 messages; a request
 
 ## Approvals and permissions
 
-Ordinary execution reviews each file change and shell command. In chat, a waiting action opens a review panel that shows the exact change as a before-and-after patch, or the exact command. Refusing is selected by default; Tab selects a decision and Enter confirms it. Escape leaves the action waiting, `/approve` reopens the panel, and `/deny` rejects the action. Lines that look like credentials are masked in the preview only. In the ordinary terminal, read the tool name, file, command, and arguments, then type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
+At the starting level, ordinary execution reviews each file change and shell command; [the level you choose](#how-much-runs-without-asking) can let them run without asking. In chat, a waiting action opens a review panel that shows the exact change as a before-and-after patch, or the exact command. Refusing is selected by default; Tab selects a decision and Enter confirms it. Escape leaves the action waiting, `/approve` reopens the panel, and `/deny` rejects the action. Lines that look like credentials are masked in the preview only. In the ordinary terminal, read the tool name, file, command, and arguments, then type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
 
 `/diff` shows the project's staged, unstaged and untracked changes at any time. It is read-only and leaves protected files out.
 
@@ -212,7 +212,28 @@ Replace `ACTION_ID` with a pending identifier. `approve next` opens review of th
 
 `policy set read-only` saves a project restriction on changes and commands. `policy set supervised` returns to normal review. `--profile read-only` restricts one invocation. Selecting supervised mode does not cancel an existing saved read-only restriction.
 
-`autonomy set none` stops agent tools. `low` asks before every tool; `medium` asks before changes and commands. Higher automatic permissions are unavailable. `leash all` selects review of every action. A disabled tool remains disabled until explicitly enabled.
+### How much runs without asking
+
+Pick the level that fits the work. Set it with `chimera autonomy set LEVEL`, with `/auto LEVEL` in chat, or in `/permissions`. It is saved for the project.
+
+| Level | What happens |
+| --- | --- |
+| `none` | All tools are stopped. Requests answer with words only. |
+| `low` | Every tool call asks, including reads. |
+| `medium` | File changes and commands ask. Reads run on their own. This is the starting level. |
+| `edits` | File changes in the project run without asking. Commands still ask. |
+| `high` | File changes and shell commands run without asking. |
+
+At `edits` and `high` these protections stay in force:
+
+- File tools cannot leave the project or touch protected files, and each editing turn still leaves a snapshot for `/rewind`.
+- Every command still runs in the operating-system sandbox: no network, no access outside the project, none of your environment.
+- Deny rules in the policy file always win, and the agent cannot change that file.
+- A read-only project, PLAN mode and disabled tools still refuse.
+- Anything that reaches outside the project still asks every time: external tool servers, browser and device sessions, notifications, and command environments.
+- Each action that ran without asking is recorded in the saved conversation.
+
+On Linux an approved or automatic command can delete project files; see [Linux](#linux). Use `medium`, or a deny rule such as `rm *`, if that matters for your project. `leash all` returns to `low`. A disabled tool remains disabled until explicitly enabled.
 
 In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools, pending approvals and the policy file's rules in one panel, and changes the saved settings through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
 

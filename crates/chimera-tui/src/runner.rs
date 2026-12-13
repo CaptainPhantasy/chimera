@@ -1654,6 +1654,31 @@ async fn run_screen(
                         }
                         continue;
                     }
+                    "/auto" => {
+                        // Typing the level is the confirmation; the saved policy changes at once.
+                        use chimera_core::approval::{PolicyStore, AUTONOMY_LEVELS};
+                        let store = PolicyStore::new(root.clone());
+                        let level = argument.trim().to_lowercase();
+                        if level.is_empty() {
+                            match store.effective() {
+                                Ok(policy) => tui.notice(&format!("Autonomy is {}. /auto edits lets file changes run without asking; /auto high also lets sandboxed commands run; /auto medium asks for both. Deny rules in the policy file always apply.", policy.autonomy)),
+                                Err(error) => tui.notice(&format!("Could not read permissions: {error:#}")),
+                            }
+                        } else if !AUTONOMY_LEVELS.contains(&level.as_str()) {
+                            tui.notice("Use /auto none, low, medium, edits or high.");
+                        } else {
+                            match store.change(|policy| { policy.autonomy = level.clone(); Ok(()) }).and_then(|_| store.effective()) {
+                                Ok(policy) if policy.autonomy == level => tui.notice(&match level.as_str() {
+                                    "edits" => "Autonomy saved: edits. File changes in this project now run without asking; commands still ask.".to_string(),
+                                    "high" => "Autonomy saved: high. File changes and sandboxed commands now run without asking. Deny rules still apply; /auto medium turns this off.".to_string(),
+                                    other => format!("Autonomy saved: {other}."),
+                                }),
+                                Ok(policy) => tui.notice(&format!("Autonomy saved: {level}, but the policy file limits this project to {}.", policy.autonomy)),
+                                Err(error) => tui.notice(&format!("Could not save autonomy: {error:#}")),
+                            }
+                        }
+                        continue;
+                    }
                     "/permissions" => {
                         if active.is_some() { tui.log.push(Message::System { text: "Cancel or finish the current request before changing permissions.".into(), kind: SystemKind::Warning }); }
                         else { tui.dialog = Some(permissions.open(root.clone(), plan)); }

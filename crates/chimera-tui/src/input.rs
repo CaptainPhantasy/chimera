@@ -665,6 +665,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("sessions", "browse and switch sessions"),
     ("rewind", "restore files edited by earlier turns"),
     ("permissions", "review and change permissions in one place"),
+    (
+        "auto",
+        "choose how much runs without asking: medium, edits or high",
+    ),
     ("memory", "browse, edit and archive saved project facts"),
     ("remember", "save a project fact after you confirm it"),
     ("skills", "browse, capture and run saved procedures"),

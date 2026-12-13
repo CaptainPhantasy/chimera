@@ -150,7 +150,11 @@ pub(super) async fn execute(
         }
         Command::Autonomy {cmd:AutonomyCmd::Set {level}}=> {
             let saved=chimera_core::approval::PolicyStore::new(workspace_root()).change(|p|{p.autonomy=level.clone();Ok(())})?;
-            output(format,json!(saved),format!("Action review saved: {level}."))
+            output(format,json!(saved),match level.as_str() {
+                "edits"=>"Autonomy saved: edits. File changes in this project run without asking; commands still ask.".to_string(),
+                "high"=>"Autonomy saved: high. File changes and sandboxed commands run without asking. Deny rules in the policy file still apply.".to_string(),
+                _=>format!("Action review saved: {level}."),
+            })
         }
         Command::Leash {target} if target=="all"=> {
             let saved=chimera_core::approval::PolicyStore::new(workspace_root()).change(|p|{p.autonomy="low".into();Ok(())})?;

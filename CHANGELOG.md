@@ -4,6 +4,10 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ## [Unreleased]
 
+### Changed
+
+- **Less asking.** Two new autonomy levels let work inside the project run without a prompt: `edits` for file changes, and `high` for file changes and sandboxed commands. Set one with `chimera autonomy set`, `/auto` in chat or `/permissions`. The starting level is still `medium`. The sandbox, deny rules, read-only, PLAN mode and rewind snapshots all still apply, and anything that reaches outside the project still asks.
+
 ### Added
 
 - **A policy file.** `chimera-policy.json` in the project holds deny rules, allow rules and limits by tool, path and command. Deny rules always apply. Allow rules apply only after you trust that exact version of the file with `chimera policy trust` or in `/permissions`, and any edit withdraws the trust. The agent cannot change the file. `chimera policy check` says what the rules decide for an action without running it.

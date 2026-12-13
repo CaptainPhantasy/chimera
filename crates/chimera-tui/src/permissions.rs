@@ -17,7 +17,7 @@ use chimera_core::policy_file::{self, Effect, LoadedPolicy, Review, POLICY_FILE}
 use chimera_tools::{DefaultToolRouter, ToolDescriptor, ToolRouter};
 use std::path::PathBuf;
 
-const AUTONOMY_LEVELS: [&str; 3] = ["none", "low", "medium"];
+use chimera_core::approval::AUTONOMY_LEVELS;
 
 /// One pending action that waits for a decision.
 struct PendingApproval {
@@ -46,6 +46,8 @@ fn autonomy_detail(level: &str) -> &'static str {
     match level {
         "none" => "Stop every tool. Requests answer with words only.",
         "low" => "Every tool action needs its own approval.",
+        "edits" => "File changes in the project run without asking; commands still need approval.",
+        "high" => "File changes and sandboxed commands run without asking. Deny rules still apply.",
         _ => "File changes and commands need approval; lookups run on their own.",
     }
 }
@@ -379,7 +381,7 @@ impl Permissions {
             let level = level.trim().to_lowercase();
             anyhow::ensure!(
                 AUTONOMY_LEVELS.contains(&level.as_str()),
-                "autonomy must be none, low or medium; automatic approval of mutations is unavailable"
+                "autonomy must be none, low, medium, edits or high"
             );
             let current = self.loaded()?.policy.autonomy.clone();
             if current == level {
@@ -407,7 +409,7 @@ impl Permissions {
             let level = level.trim().to_lowercase();
             anyhow::ensure!(
                 AUTONOMY_LEVELS.contains(&level.as_str()),
-                "autonomy must be none, low or medium; automatic approval of mutations is unavailable"
+                "autonomy must be none, low, medium, edits or high"
             );
             let current = self.loaded()?.policy.autonomy.clone();
             anyhow::ensure!(
@@ -942,7 +944,9 @@ mod tests {
                 .expect_err("an invalid choice must be refused");
             assert!(
                 error.to_string().contains("unknown tool")
-                    || error.to_string().contains("none, low or medium")
+                    || error
+                        .to_string()
+                        .contains("none, low, medium, edits or high")
                     || error.to_string().contains("not offered"),
                 "user-facing refusal for {action}: {error}"
             );

@@ -318,6 +318,11 @@ impl ToolRouter for SavedRouter {
         }
         let allowed_by_rule=match verdict {Verdict::Allow {rule}=>Some(rule),_=>None};
         let inner_approval=self.inner.approval_required(&call).await?;
+        // The project's autonomy level can let work inside the project run
+        // without a prompt. Deny rules were applied above, read-only and
+        // disabled tools were checked, and commands still run in the sandbox.
+        let autonomy=policy.effective()?.autonomy;
+        let allowed_by_autonomy=allowed_by_rule.is_none() && call.world.is_none() && crate::approval::runs_without_review(&autonomy,&call.tool);
         if let (Some(rule),true)=(allowed_by_rule,review_every_action || inner_approval) {
             // A trusted allow rule stands in for the prompt. The action is
             // recorded and shown, and still runs inside the sandbox.
@@ -325,6 +330,10 @@ impl ToolRouter for SavedRouter {
             let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"allowed","tool":call.tool,"rule":rule})}).await;
             policy.check(&call.tool,descriptor.read_only)?;
             if inner_approval {self.inner.approve_once(&call).await?;}
+        } else if allowed_by_autonomy && inner_approval {
+            self.store.append_event(self.session, SessionEvent::Custom {key:"autonomy_allowed".into(),payload:json!({"tool":call.tool,"autonomy":autonomy,"action":crate::approval::display_value(call.args.clone())})}).await?;
+            policy.check(&call.tool,descriptor.read_only)?;
+            self.inner.approve_once(&call).await?;
         } else if review_every_action || inner_approval {
             let approvals=ApprovalStore::new(self.root.clone());
             let pending=approvals.request(self.session,call.clone(),std::time::Duration::from_secs(300))?;
@@ -710,6 +719,65 @@ mod tests {
         let state = saved.store.load(saved.id).await.unwrap();
         let recorded: Vec<&str> = state.events.iter().filter_map(|event| match event { SessionEvent::Custom { key, .. } if key.starts_with("policy_") => Some(key.as_str()), _ => None }).collect();
         assert_eq!(recorded, ["policy_denied", "policy_allowed", "policy_denied"]);
+    }
+    #[tokio::test]
+    async fn autonomy_levels_let_project_edits_run_without_a_prompt_and_deny_rules_still_win() {
+        use crate::approval::PolicyStore;
+        use crate::policy_file::POLICY_FILE;
+        let project = root().canonicalize().unwrap();
+        for folder in ["src", "migrations"] { std::fs::create_dir(project.join(folder)).unwrap(); }
+        let mut saved = SavedSession::create(project.clone(), "autonomy").await.unwrap();
+        let tools: Arc<dyn ToolRouter> = Arc::new(chimera_tools::DefaultToolRouter::new(Some(project.clone())));
+        let (events, mut receive) = event_channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen = prompts.clone();
+        tokio::spawn(async move {
+            while let Some(event) = receive.recv().await {
+                if let RunEvent::Approval { call, answer, .. } = event { seen.lock().unwrap().push(call.args["path"].as_str().unwrap().to_string()); let _ = answer.send(false); }
+            }
+        });
+        macro_rules! ask { ($path:expr) => {
+            saved.run(&WriteNamedFile, tools.clone(), "test", $path, &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap()
+        }; }
+        let policy = PolicyStore::new(project.clone());
+
+        // The saved default still asks.
+        ask!("src/asked.rs");
+        assert_eq!(prompts.lock().unwrap().len(), 1);
+        assert!(!project.join("src/asked.rs").exists());
+
+        // "edits" and "high" let a file change inside the project run at once.
+        for (level, file) in [("edits", "src/edits.rs"), ("high", "src/high.rs")] {
+            policy.change(|p| { p.autonomy = level.into(); Ok(()) }).unwrap();
+            ask!(file);
+            assert_eq!(std::fs::read_to_string(project.join(file)).unwrap(), "written by the agent", "{level}");
+        }
+        assert_eq!(prompts.lock().unwrap().len(), 1, "no prompt at edits or high");
+
+        // A deny rule still refuses, and read-only still refuses, at the highest level.
+        std::fs::write(project.join(POLICY_FILE), r#"{"version":1,"rules":[{"effect":"deny","tool":"write_file","path":"migrations/**"}]}"#).unwrap();
+        ask!("migrations/001.sql");
+        assert!(!project.join("migrations/001.sql").exists());
+        // The agent still cannot rewrite its own rules.
+        ask!(POLICY_FILE);
+        assert!(std::fs::read_to_string(project.join(POLICY_FILE)).unwrap().contains("migrations"));
+        policy.change(|p| { p.read_only = true; Ok(()) }).unwrap();
+        let refused = saved.run(&WriteNamedFile, tools.clone(), "test", "src/read-only.rs", &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await;
+        assert!(refused.is_err() || !project.join("src/read-only.rs").exists());
+        assert!(!project.join("src/read-only.rs").exists());
+        policy.change(|p| { p.read_only = false; Ok(()) }).unwrap();
+
+        // A policy file that asks for every action to be reviewed overrides the level.
+        std::fs::write(project.join(POLICY_FILE), r#"{"version":1,"review":"everything"}"#).unwrap();
+        ask!("src/reviewed.rs");
+        assert!(!project.join("src/reviewed.rs").exists());
+        assert_eq!(prompts.lock().unwrap().last().unwrap(), "src/reviewed.rs");
+
+        // Each automatic action is recorded in the saved conversation.
+        let state = saved.store.load(saved.id).await.unwrap();
+        let recorded = state.events.iter().filter(|event| matches!(event, SessionEvent::Custom { key, .. } if key == "autonomy_allowed")).count();
+        assert_eq!(recorded, 2);
     }
     #[tokio::test]
     async fn a_turn_that_edits_files_is_snapshotted_for_rewind() {

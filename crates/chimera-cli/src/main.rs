@@ -986,7 +986,13 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
             };
             output(format, json!({"saved":saved,"effective":now,"effective_read_only":effective.read_only,"writes_require_exact_approval":rules.as_ref().is_none_or(|loaded|!loaded.trusted || loaded.file.allow_rules().count()==0),"network":false,
                 "policy_file":rules.as_ref().map(|loaded|json!({"name":POLICY_FILE,"trusted":loaded.trusted,"rules":loaded.file.rules,"read_only":loaded.file.read_only,"review":loaded.file.review,"disabled_tools":loaded.file.disabled_tools}))}),
-                format!("Read only: {}. Action review: {}. Disabled tools: {}. Changes and shell commands require exact approval unless a trusted allow rule covers them.\n{file_text}",effective.read_only,now.autonomy,now.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", ")))
+                format!("Read only: {}. Autonomy: {}. Disabled tools: {}. {}\n{file_text}",effective.read_only,now.autonomy,now.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", "),match now.autonomy.as_str() {
+                    "edits"=>"File changes in the project run without asking; commands need exact approval unless a trusted allow rule covers them.",
+                    "high"=>"File changes and sandboxed commands run without asking; deny rules still apply.",
+                    "low"=>"Every tool action needs exact approval unless a trusted allow rule covers it.",
+                    "none"=>"All tools are stopped.",
+                    _=>"Changes and shell commands require exact approval unless a trusted allow rule covers them.",
+                }))
         }
         Command::Policy { cmd: PolicyCmd::Check { tool, path, command } } => {
             use chimera_core::policy_file::{self, Verdict, POLICY_FILE};

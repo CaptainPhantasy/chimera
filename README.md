@@ -62,7 +62,7 @@ chimera run --interactive "Help me make that improvement and check it."
 chimera session list
 ```
 
-Planning can read the project. File changes and shell commands need approval for the exact action. In chat, use `/approve` or `/deny`. Use `/cancel` to stop a request and `/quit` to leave.
+Planning can read the project. To start with, file changes and shell commands need approval for the exact action; in chat, use `/approve` or `/deny`. When you trust the work, `/auto edits` lets file changes run without asking and `/auto high` lets sandboxed commands run too. Use `/cancel` to stop a request and `/quit` to leave.
 
 ![CHIMERA keyboard and chat command help](docs/images/chimera-help.png)
 

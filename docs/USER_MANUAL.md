@@ -402,6 +402,7 @@ chimera --format json run --unattended --policy ci/policy.json "Fix the failing 
 - `--unattended` never asks. An action that would need your approval is refused at once, and the model is told, so it can finish without it or say that it is needed. Each refusal is recorded.
 - `--policy FILE` uses that file instead of the project's `chimera-policy.json`, for this run only. Its allow rules, [completion checks](#completion-checks) and [hooks](#hooks) are in force without `chimera policy trust`: naming the file when you start the run is the review. It is read once, when the run starts, so nothing the run does can change it. The project's own file and its trust record are not used or changed.
 - `--policy` is accepted only together with `--unattended`.
+- `--unattended` cannot be combined with `--mcp-config`, because starting an external tool program needs your review. The run is refused before anything starts.
 - Deny rules, read-only, disabled tools and the sandbox apply as always. The [autonomy level](#how-much-runs-without-asking) saved for the project still applies, so at `edits` or `high` some actions run without an allow rule.
 - Messages about a rule call the rules `chimera-policy.json`; in a run with `--policy` they mean the file you named.
 

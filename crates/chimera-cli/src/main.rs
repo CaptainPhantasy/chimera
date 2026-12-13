@@ -788,6 +788,9 @@ impl std::error::Error for Unfinished {}
 const EXIT_UNFINISHED: u8 = 2;
 
 async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format: OutputFormat, profile: Option<&str>,mcp_config:Option<std::path::PathBuf>,world:Option<String>,unattended:Unattended) -> Result<()> {
+    // Starting an external program needs a person's review, which an
+    // unattended run can never get, so refuse before anything starts.
+    anyhow::ensure!(!(unattended.on && mcp_config.is_some()),"--unattended cannot start external tool programs (--mcp-config): starting them needs a person's review");
     // The declared policy is read once, before anything else can touch the project.
     if let Some(file)=&unattended.policy {
         let declared=chimera_core::policy_file::declare(&workspace_root(),file)?;

@@ -24,7 +24,7 @@ Bring your own model. Keep your hands on the controls. Make the machine show its
 
 ## Get it on the bench
 
-This version targets **macOS**.
+This version runs on **macOS** and **Linux**. On Linux, install [Bubblewrap](https://github.com/containers/bubblewrap) (the `bubblewrap` package) first: CHIMERA runs shell commands inside it and starts no command without it.
 
 **From a release.** Each tagged version on the [releases page](https://github.com/CaptainPhantasy/chimera/releases) has an archive for Apple silicon Macs and a `SHA256SUMS` file. Download both into one folder, then check the archive and install it:
 
@@ -36,7 +36,7 @@ python3 install.py install --package . --prefix "$HOME/.local"
 "$HOME/.local/bin/chimera" --version
 ```
 
-The archive is not signed or notarized by Apple. On other Macs, build from source.
+The archive is not signed or notarized by Apple. On other Macs and on Linux, build from source.
 
 **From source.** You need Rust and Cargo; the current build uses Rust 1.98. Use the checked-in dependency versions:
 

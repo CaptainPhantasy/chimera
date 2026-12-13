@@ -4,7 +4,9 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Linux support.** Shell commands, command environments and the bash tool now work on Linux, inside a Bubblewrap sandbox with no network, its own process tree, none of your environment, and the same protected names as on macOS. If Bubblewrap is missing or cannot create a sandbox, no command is started. The [manual](docs/USER_MANUAL.md#linux) lists three places where the Linux sandbox is weaker than the macOS one.
 
 ## [0.1.0-beta] - 2026-12-13
 

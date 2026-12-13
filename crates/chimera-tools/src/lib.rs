@@ -996,13 +996,6 @@ mod default_router_tests {
     }
 
     #[test]
-    // Runs a real command, which needs the operating-system sandbox. Only
-    // macOS has one today; the Linux sandbox is item 9 in
-    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
-    )]
     fn bash_runs_command() {
         let dir = unique_dir();
         let router = router_for(&dir);

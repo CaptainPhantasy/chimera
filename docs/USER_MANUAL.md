@@ -4,7 +4,7 @@ Reviewed 14 October 2026. Updated 13 December 2026.
 
 [README](../README.md) · [Quick start](QUICKSTART.md) · [Commands sheet](COMMANDS.md)
 
-CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes version 0.1.0-beta and its macOS execution path.
+CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes the build after 0.1.0-beta, on macOS and Linux.
 
 ## Contents
 
@@ -43,6 +43,20 @@ chimera tui
 Replace the example project path. Settings normally live in `~/.chimera/config.json`. `init` creates a missing settings file and preserves an existing one. It does not install or start a model service.
 
 An interactive screen can remain open while you fix missing settings. `/connect` (also `/setup` or F2) opens guided provider setup; `/reload` reads saved settings again. Ordinary `run` and `plan` commands require valid model settings before starting work.
+
+### Linux
+
+Install Bubblewrap before you use CHIMERA on Linux, for example `sudo apt install bubblewrap` on Debian and Ubuntu. CHIMERA runs every shell command inside it. If Bubblewrap is missing, or the system will not let it create a sandbox, no command is started and the message says which of the two happened. Some systems block the unprivileged user namespaces Bubblewrap needs; the project's own Linux tests run on Ubuntu with `kernel.apparmor_restrict_unprivileged_userns` set to `0`.
+
+A sandboxed command on Linux sees only the system's program folders (read-only), your project, and an installed Rust toolchain. It has no network, cannot see other processes, and gets none of your environment. In PLAN mode and read-only command environments the project is mounted read-only and nothing is writable.
+
+The same names are protected as on macOS. `.env`, `.env.*`, `.ssh`, `.aws`, `.codex`, `.supercache` and `.chimera` are replaced by unreadable placeholders at any depth, and `.git` and `.agents` cannot be written. Three things differ from macOS:
+
+- Protection covers the files and folders that exist when the command starts. A command can create a new file with a protected name, for example a new `.env`; on macOS that is refused.
+- An approved command can delete or rename ordinary project files. On macOS the sandbox refuses deletion.
+- A project with more than one million files is refused, because every entry is checked for protected names before each command.
+
+Two empty placeholders are kept in `~/.chimera/sandbox/`. Release archives are built for macOS only, so build from source on Linux.
 
 ### Installing a local release package
 

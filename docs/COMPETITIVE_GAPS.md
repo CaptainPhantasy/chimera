@@ -53,7 +53,7 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | 6 | Continue / new conversation in chat | Feature | P1 | Mostly done |
 | 7 | Persistent allow/deny rules | Determinism | P0 | Open |
 | 8 | One unified permission mode | Determinism | P0 | Partly done |
-| 9 | Linux and Windows sandbox | Feature | P1 | Open |
+| 9 | Linux and Windows sandbox | Feature | P1 | Linux done |
 | 10 | Diff preview in approvals | Feature | P0 | Done in chat |
 | 11 | `@file` mentions with fuzzy search | Determinism | P1 | Open |
 | 12 | Image and screenshot input | Feature | P3 | Open |
@@ -118,6 +118,7 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Still needed:** One mode switch, backed by the policy file (item 21), with the effective mode visible in the status bar.
 
 ### 9. Linux and Windows sandbox
+- **Update, 13 December 2026:** Linux is done with Bubblewrap (`crates/chimera-shell/src/process.rs`, `sandboxed_command` for Linux). Windows still has no sandbox and starts no command. `docs/USER_MANUAL.md` lists where the Linux sandbox is weaker than the macOS one.
 - **CHIMERA:** macOS `sandbox-exec` only. Other platforms refuse to run commands (`crates/chimera-shell/src/process.rs:39`, `:68`).
 - **Competitors:** Codex sandboxes Linux with Landlock/seccomp or Bubblewrap and has a native Windows sandbox. Claude Code sandboxes Linux with Bubblewrap.
 - **Needed:** A Linux sandbox using Landlock or Bubblewrap, then Windows. Keep failing closed where no sandbox is available.

@@ -140,19 +140,35 @@ Launch `chimera tui`, `chimera tui "request"`, or `chimera run --interactive "re
 
 ![Built-in tools listed in an actual CHIMERA session](images/chimera-tools.png)
 
-Start with a small request: “Read the project and explain how its tests run.” Use `/plan TEXT` when you want reading and advice without file changes or shell commands. Use `/run TEXT` when you want action under the current permissions.
+Start with a small request: “Read the project and explain how its tests run.” Use `/plan` when you want reading and advice without file changes or shell commands, and `/run` when you want action under the current permissions. The mode you pick stays selected for follow-ups and shows in the status bar; add text after either command to send a request at once.
 
 A useful work cycle is: ask for an explanation, agree on one change, review the exact proposed action, then inspect the files and check results. A model saying “done” is not independent proof of its claim.
 
-F1 opens help; Escape closes it. Shift+Enter or Alt+Enter adds a new line when supported by your terminal. PageUp and PageDown scroll. Tab expands the latest tool result. Up and Down recall earlier input. `/theme` or Ctrl+L switches the display.
+F1 opens help; Escape closes it. Type `/` to see command suggestions and press Tab to complete one. Shift+Enter or Alt+Enter adds a new line when supported by your terminal. PageUp, PageDown, Shift+Up, Shift+Down and the mouse wheel scroll. Tab expands the latest tool result and Shift+Tab folds them all. Up and Down recall earlier input, which survives restarts. `/theme` or Ctrl+L switches the display and remembers your choice. The [commands sheet](COMMANDS.md#inside-chat) lists every command and key.
 
-Use `/cancel` to stop a request without leaving. `/quit`, `/exit`, or Ctrl+C stops work and exits chat. `/clear` clears the displayed messages, not saved history or context. To start a separate conversation, leave and launch a new chat.
+Use `/cancel` or Ctrl+C to stop a request without leaving. `/quit`, `/exit`, or Ctrl+Q stops work and exits chat. `/clear` clears the displayed messages, not saved history or context. `/new` starts a fresh conversation with fresh context; the current one stays saved and `/sessions` reopens it.
 
 Usage totals appear only when the service supplies them. The app does not estimate cost. An empty or unfinished answer, failed tool, or exhausted work limit must be treated as unfinished work.
 
+### Long prompts and follow-ups
+
+`/editor` or Ctrl+G opens the draft in your editor: the `editor` value in your settings file, otherwise `$VISUAL`, then `$EDITOR`. When you save and close, the text returns to the input. Nothing is sent until you press Enter.
+
+Text you send while a request is running is queued and runs afterwards in the mode it was sent in. `/queue` lists queued requests; Enter moves one back to the input for editing. Cancelling pauses the queue without discarding it, and `/queue resume` continues it.
+
+### Finding earlier output
+
+`/search TEXT` or Ctrl+F finds literal text in the current and archived screen output. `/load-older` loads earlier saved messages of the conversation, and `/latest` returns to the live view. `/tools-view` lets you pick any tool result on the page to inspect.
+
+### Context limit
+
+A conversation can hold at most 4 MiB of saved text or 4,096 messages; a request that would pass that limit stops with an error, and nothing is summarized. `/context` shows an approximate size for the next request. `/context N` records your model's limit in tokens so the status bar can show headroom; CHIMERA does not guess the limit from a model name. The figure is an estimate from text size, not a tokenizer count. Use `/new` when a conversation is close to its limit.
+
 ## Approvals and permissions
 
-Ordinary execution reviews each file change and shell command. Read the tool name, file, command, and arguments before deciding. In chat, use `/approve` or `/deny`. In the ordinary terminal, type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
+Ordinary execution reviews each file change and shell command. In chat, a waiting action opens a review panel that shows the exact change as a before-and-after patch, or the exact command. Refusing is selected by default; Tab selects a decision and Enter confirms it. Escape leaves the action waiting, `/approve` reopens the panel, and `/deny` rejects the action. Lines that look like credentials are masked in the preview only. In the ordinary terminal, read the tool name, file, command, and arguments, then type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
+
+`/diff` shows the project's staged, unstaged and untracked changes at any time. It is read-only and leaves protected files out.
 
 To review saved pending actions from another terminal in the same project:
 
@@ -167,6 +183,8 @@ Replace `ACTION_ID` with a pending identifier. `approve next` opens review of th
 `policy set read-only` saves a project restriction on changes and commands. `policy set supervised` returns to normal review. `--profile read-only` restricts one invocation. Selecting supervised mode does not cancel an existing saved read-only restriction.
 
 `autonomy set none` stops agent tools. `low` asks before every tool; `medium` asks before changes and commands. Higher automatic permissions are unavailable. `leash all` selects review of every action. A disabled tool remains disabled until explicitly enabled.
+
+In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools and pending approvals in one panel, and changes them through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
 
 Files read before an edit are checked for intervening changes. Original file contents are preserved for recovery. Tools have project and private-data boundaries; an approval does not grant unrestricted access to the machine or network.
 
@@ -184,9 +202,15 @@ chimera replay SESSION_ID
 chimera session export SESSION_ID
 ```
 
+In chat, `/sessions` lists this project's conversations with the most recently used first. Enter resumes one in place and keeps your unsent draft. Delete archives a conversation after you confirm; archived conversations stay private and can be restored from the same list.
+
 `resume` opens the saved chat. `fork` creates another saved conversation from it; use the returned identifier to resume the new copy. `replay` displays the saved conversation without rerunning tools. It may contain private text. `export` produces diagnostic data without conversation bodies, tool arguments, or file paths; inspect it before sharing.
 
 ### Checkpoints and file restoration
+
+In chat, every turn that edits files leaves an automatic snapshot of the files it edited. `/rewind` lists the snapshots newest first, previews exactly what a restore would change, and restores after you confirm. The current versions are kept in a private archive first, and the conversation returns to the point right after that turn. Restoring is refused in PLAN mode. A snapshot covers only the files that turn edited, so it is not a project backup. If a snapshot cannot be saved, the turn still finishes and the failure is written to the diagnostic log only; check `/rewind` before relying on one.
+
+The `checkpoint` commands capture files you name yourself:
 
 ```sh
 chimera checkpoint create --session SESSION_ID --file src/example.rs --file notes.txt
@@ -242,6 +266,8 @@ chimera memory show MEMORY_ID
 
 New and resumed requests read a limited selection of those facts. Saved text cannot grant permission. `memory forget MEMORY_ID` archives a fact; `memory compact` combines exact duplicates.
 
+In chat, `/memory` browses, searches, edits and archives the same facts, and keeps the earlier text in history. `/remember` opens a form so you can review a fact before it is saved; `/remember TEXT` fills the form in for you. Nothing is written until you choose Save.
+
 A skill saves a completed objective to run again:
 
 ```sh
@@ -251,6 +277,8 @@ chimera skill run project-review
 ```
 
 The new run uses current permissions. Capturing a workflow does not authorize its later changes.
+
+In chat, `/skills` lists saved procedures and can capture the open conversation as a new one after you name it. `/skills NAME` sends the procedure's objective as a normal request with the usual approvals. Earlier tool calls are not replayed.
 
 An evaluation is a named check with an explicit command and target file:
 
@@ -278,6 +306,8 @@ Scheduling saves the job; `up` starts the project's background service. `down` s
 Supported frequencies are `hourly`, `daily`, `every:SECONDS`, `once:DATE_WITH_TIME_ZONE`, and `cron:FIVE_NUMERIC_UTC_FIELDS`. The last form is a five-part time schedule interpreted in UTC. Quote a schedule containing spaces. A watch job reacts to its matching project files.
 
 Inspect work with `jobs inspect JOB_ID`. Pause, resume, or cancel it with the corresponding `jobs` command. Background changes still need exact approval. Use `approve list` and `approve action ACTION_ID` in the same project. Failed jobs pause. After a crash, uncertain work is marked interrupted and paused, preventing automatic repetition of possible side effects. Inspect its saved result before resuming.
+
+In chat, `/jobs` lists the project's saved jobs, shows a job's details, and creates, pauses, resumes or stops one. A stopped job never runs again, so stopping asks you to confirm. The panel says when the background service is not running; start it with `chimera up`.
 
 The service uses a private local control socket, not a public network port. Merely creating a schedule does not prove it has run or delivered a notification.
 
@@ -320,6 +350,8 @@ The `mcp` commands connect other tool programs through MCP, a shared format for 
 ```
 
 The program path is a placeholder. Use an actual installed server and its required arguments. Starting the program needs explicit review. List its tools with `chimera mcp --config servers.json tools my-tools`. Attach it to an ordinary request with `chimera run "request" --mcp-config servers.json`. Each later tool call has its own approval. Failed connections require fresh startup review; uncertain calls are not automatically repeated. Server descriptions cannot grant permission.
+
+In chat, `/mcp` shows the saved connections, offers a form that adds one checked entry, starts a server after you confirm, and attaches its tools to the conversation. Chat reads the file named by `CHIMERA_MCP_CONFIG`, or `~/.floyd-code/mcp.json` when that is not set. Only programs that use standard input and output are supported; servers reached over HTTP are rejected.
 
 ### Android
 

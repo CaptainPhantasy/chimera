@@ -1253,6 +1253,7 @@ async fn run_screen(
     let mut external = crate::external::External::default();
     let mut jobs = crate::jobs::Jobs::default();
     let mut review = crate::review::GitReview::default();
+    let mut instructions_shown = String::new();
     let mut branch_checked = tokio::time::Instant::now();
     let restore = TerminalGuard::new();
     let mut terminal = init_terminal()?;
@@ -1315,6 +1316,10 @@ async fn run_screen(
                                 tui.status.usage_available = value["available"].as_bool().unwrap_or(false);
                             }
                             "iteration" => tui.status.iteration = value.as_u64().or_else(|| value["n"].as_u64()).unwrap_or(0) as usize,
+                            // Shown when it first applies and again only when it changes.
+                            "instructions" => if let Some(line) = chimera_core::instructions::describe(&value) {
+                                if instructions_shown != line { tui.notice(&line); instructions_shown = line; }
+                            },
                             _ => {},
                         }
                     }
@@ -1717,7 +1722,7 @@ async fn run_screen(
                 let cancellation = cancel.subscribe();
                 let provider = config.build_provider();
                 let model = config.provider.model.clone();
-                let agent_config = AgentConfig { max_iterations: config.agent.max_iterations, temperature: Some(config.provider.temperature), max_tokens: Some(config.provider.max_tokens), ..Default::default() };
+                let agent_config = AgentConfig { max_iterations: config.agent.max_iterations, temperature: Some(config.provider.temperature), max_tokens: Some(config.provider.max_tokens), project_instructions: config.agent.project_instructions, ..Default::default() };
                 let policy = if plan { chimera_tools::ToolPolicy::read_only() } else { chimera_tools::ToolPolicy::supervised() };
                 let tools: Arc<dyn chimera_tools::ToolRouter> = match external.attached() {
                     Some(attached) if !plan => attached,

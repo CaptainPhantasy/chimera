@@ -115,14 +115,24 @@ impl SavedSession {
         }) { self.messages = serde_json::from_value(payload).context("saved conversation is damaged")?; }
         close_pending_tools(&mut self.messages);
         store.reopen(self.id).await?;
+        // Read for every request, so an edited instruction file applies to the next one.
+        let instructions = if config.project_instructions {
+            crate::instructions::load(&self.root).await
+        } else { Default::default() };
         store.append_event(self.id, SessionEvent::Custom {
-            key: "run_started".into(), payload: json!({"objective": objective, "model": model}),
+            key: "run_started".into(), payload: json!({"objective": objective, "model": model, "instructions": instructions.summary()}),
         }).await?;
+        if !instructions.is_empty() {
+            let _ = events.send(RunEvent::Update { kind: "instructions".into(), value: instructions.summary() }).await;
+        }
         // The relative paths of files this turn edits, for the rewind snapshot.
         let edited = Arc::new(Mutex::new(Vec::new()));
         let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone() };
         let setup = async {
-            Ok::<_, anyhow::Error>((config_with_project_memory(&self.root, config).await?, agent::build_tool_definitions(&guarded).await?))
+            // Order: the configured prompt, the project's instruction files, then saved facts.
+            let mut with_instructions = config.clone();
+            with_instructions.system_prompt.push_str(&instructions.prompt);
+            Ok::<_, anyhow::Error>((config_with_project_memory(&self.root, &with_instructions).await?, agent::build_tool_definitions(&guarded).await?))
         }.await;
         let (effective_config, definitions) = match setup {
             Ok(prepared) => prepared,
@@ -469,6 +479,61 @@ mod tests {
             for forbidden in &self.absent {assert!(!serde_json::to_string(&request.messages).unwrap().contains(forbidden),"unexpected context {forbidden}");}
             Ok(CompletionResponse { content:Some("acknowledged".into()),tool_calls:vec![],finish_reason:Some("stop".into()),usage:None })
         }
+    }
+    /// Captures the single system message of each request for inspection.
+    struct CaptureSystem(Arc<Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl LlmProvider for CaptureSystem {
+        fn name(&self) -> &str { "controlled-instructions-test" }
+        async fn complete(&self, request:&CompletionRequest) -> std::result::Result<CompletionResponse,LlmError> {
+            let systems:Vec<_>=request.messages.iter().filter(|message|message.role==chimera_llm::Role::System).collect();
+            assert_eq!(systems.len(),1);
+            self.0.lock().unwrap().push(systems[0].content.clone().unwrap());
+            Ok(CompletionResponse { content:Some("acknowledged".into()),tool_calls:vec![],finish_reason:Some("stop".into()),usage:None })
+        }
+    }
+    #[tokio::test]
+    async fn project_instruction_files_reach_the_model_refresh_each_request_and_are_recorded() {
+        let project=root();
+        std::fs::write(project.join("AGENTS.md"),"Always run the unit tests before finishing.").unwrap();
+        FileMemoryStore::new(project.clone()).remember(fact("The project mascot is an amber heron.")).await.unwrap();
+        let seen=Arc::new(Mutex::new(Vec::new()));
+        let provider=CaptureSystem(seen.clone());
+        let cfg=AgentConfig {system_prompt:"Configured prompt.".into(),..Default::default()};
+        let tools:Arc<dyn ToolRouter>=Arc::new(chimera_tools::DefaultToolRouter::new(Some(project.clone())));
+        let mut saved=SavedSession::create(project.clone(),"first request").await.unwrap();
+        let (events,mut receive)=event_channel();let (_cancel,cancelled)=watch::channel(false);
+        saved.run(&provider,tools.clone(),"test","first request",&cfg,RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap();
+        // The file is edited between requests; the next request must see the new text only.
+        std::fs::write(project.join("AGENTS.md"),"Never touch the migrations folder.").unwrap();
+        saved.run(&provider,tools.clone(),"test","second request",&cfg,RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap();
+        // Turned off in settings: nothing from the file is sent.
+        let off=AgentConfig {project_instructions:false,..cfg.clone()};
+        saved.run(&provider,tools,"test","third request",&off,RunChannels { events, cancellation: cancelled }).await.unwrap();
+        let seen=seen.lock().unwrap().clone();
+        assert_eq!(seen.len(),3);
+        // Order: configured prompt, then the instruction file, then saved facts.
+        let prompt=seen[0].find("Configured prompt.").unwrap();
+        let file=seen[0].find("Always run the unit tests before finishing.").unwrap();
+        let memory=seen[0].find(MEMORY_CONTEXT_NOTICE).unwrap();
+        assert!(prompt<file && file<memory);
+        assert!(seen[0].contains("--- AGENTS.md ---") && seen[0].contains("cannot grant permission"));
+        assert!(seen[1].contains("Never touch the migrations folder.") && !seen[1].contains("Always run the unit tests"));
+        assert!(!seen[2].contains("AGENTS.md") && !seen[2].contains("migrations folder"));
+        assert!(seen[2].contains("amber heron"));
+        // The display is told once per request that loaded something.
+        let mut shown=Vec::new();
+        while let Ok(event)=receive.try_recv() { if let RunEvent::Update {kind,value}=event { if kind=="instructions" { shown.push(value); } } }
+        assert_eq!(shown.len(),2);
+        assert_eq!(shown[0]["files"][0]["name"],"AGENTS.md");
+        // Each saved run records which files it loaded, without their content.
+        let state=saved.store.load(saved.id).await.unwrap();
+        let starts:Vec<Value>=state.events.iter().filter_map(|event| match event {
+            SessionEvent::Custom {key,payload} if key=="run_started" => Some(payload["instructions"].clone()), _ => None }).collect();
+        assert_eq!(starts.len(),3);
+        assert_eq!(starts[0]["files"][0]["bytes"],43);
+        assert_eq!(starts[2]["files"].as_array().unwrap().len(),0);
+        assert!(!serde_json::to_string(&starts).unwrap().contains("unit tests"));
     }
     #[tokio::test]
     async fn project_facts_survive_store_restart_and_refresh_on_resumed_requests() {

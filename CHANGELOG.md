@@ -6,6 +6,7 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ### Added
 
+- **Project instruction files.** A project's `AGENTS.md`, then its `CHIMERA.md`, is sent with every request, so the model follows your build steps and conventions. The files are read fresh for each request, are limited to 32 KiB together, and cannot grant permission. Chat and the ordinary terminal say what was loaded, and `agent.project_instructions: false` turns it off.
 - **Linux support.** Shell commands, command environments and the bash tool now work on Linux, inside a Bubblewrap sandbox with no network, its own process tree, none of your environment, and the same protected names as on macOS. If Bubblewrap is missing or cannot create a sandbox, no command is started. The [manual](docs/USER_MANUAL.md#linux) lists three places where the Linux sandbox is weaker than the macOS one.
 
 ## [0.1.0-beta] - 2026-12-13

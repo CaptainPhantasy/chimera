@@ -62,6 +62,8 @@ pub struct AgentConfig {
     pub temperature: Option<f32>,
     /// Max tokens per completion.
     pub max_tokens: Option<u32>,
+    /// Add the project's `AGENTS.md` and `CHIMERA.md` to the system prompt.
+    pub project_instructions: bool,
 }
 
 impl Default for AgentConfig {
@@ -71,6 +73,7 @@ impl Default for AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             temperature: Some(0.0),
             max_tokens: Some(8192),
+            project_instructions: true,
         }
     }
 }

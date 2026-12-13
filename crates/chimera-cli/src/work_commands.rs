@@ -33,6 +33,7 @@ async fn run_team(
         max_iterations: cfg.agent.max_iterations,
         temperature: Some(cfg.provider.temperature),
         max_tokens: Some(cfg.provider.max_tokens),
+        project_instructions: cfg.agent.project_instructions,
         ..Default::default()
     };
     let execute = registry.execute(

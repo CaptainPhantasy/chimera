@@ -91,7 +91,8 @@ This example is for a service on your own computer:
     "max_response_bytes": 8388608
   },
   "agent": {
-    "max_iterations": 40
+    "max_iterations": 40,
+    "project_instructions": true
   }
 }
 ```
@@ -110,6 +111,7 @@ Use the service's actual address and model name. CHIMERA adds `/chat/completions
 | `idle_timeout_secs` | Allowed wait between response pieces. |
 | `max_response_bytes` | Maximum response size CHIMERA accepts. |
 | `agent.max_iterations` | Maximum model/tool steps for a request. |
+| `agent.project_instructions` | Send the project's `AGENTS.md` and `CHIMERA.md` with each request. On unless set to `false`. |
 
 Settings are JSON: use double quotes and no trailing commas. Unknown fields and invalid explicit settings produce errors rather than silently switching services.
 
@@ -138,6 +140,20 @@ CHIMERA_CONFIG=/absolute/path/to/config.json chimera tui
 ```
 
 After editing the file, finish or cancel active work and use `/reload`. Changes to environment values require restarting the app. `/model NAME` changes the current chat's choice; `/models` lists a saved service's models and saves the one you choose as a lasting default. When `CHIMERA_MODEL` or another environment value is set, it keeps winning in that session and the screen says so. Reloading returns to the configured settings.
+
+### Project instructions
+
+Put your project's working guidance for coding agents in an `AGENTS.md` file in the project folder: how to build and test, conventions to follow, folders to leave alone. CHIMERA sends it to the model with every request, so an edit applies to your next request without a restart. A `CHIMERA.md` file in the same folder is sent after it, for anything specific to CHIMERA.
+
+When a request loads a file, chat and the ordinary terminal say so once, for example “Project instructions loaded: AGENTS.md (1.2 KiB).” Each saved run records which files it loaded and their sizes, not their text.
+
+- Only the two files in the project folder are read. Files in subfolders and your home folder are not.
+- Together they may use 32 KiB. A longer file is cut there and the message says so.
+- A file that links outside the project, or is not a regular file, is not read; the message names it and the reason.
+- The text is guidance for the model. It cannot approve an action or change your permission settings; those are enforced separately.
+- The text goes to your model service with the request, like the rest of the conversation. Keep secrets out of it.
+
+Set `agent.project_instructions` to `false` in the settings file to turn this off.
 
 ### Check a connection
 

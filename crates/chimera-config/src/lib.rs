@@ -141,12 +141,16 @@ impl Default for ProviderConfig {
 pub struct AgentConfig {
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
+    /// Add the project's `AGENTS.md` and `CHIMERA.md` to each request.
+    #[serde(default = "default_project_instructions")]
+    pub project_instructions: bool,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_iterations: default_max_iterations(),
+            project_instructions: default_project_instructions(),
         }
     }
 }
@@ -175,6 +179,9 @@ fn default_temperature() -> f32 {
 }
 fn default_max_tokens() -> u32 {
     8192
+}
+fn default_project_instructions() -> bool {
+    true
 }
 fn default_max_iterations() -> usize {
     40
@@ -483,6 +490,20 @@ mod tests {
         assert_eq!(cfg.provider.model, "local-model");
         assert_eq!(cfg.agent.max_iterations, 10);
         // Keep the uniquely named temporary fixture available as test evidence.
+    }
+
+    #[test]
+    fn project_instructions_default_on_and_can_be_turned_off() {
+        assert!(Config::default().agent.project_instructions);
+        let path = std::env::temp_dir().join(format!(
+            "chimera-config-instructions-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"agent":{"project_instructions":false}}"#).unwrap();
+        let cfg = Config::load_with_environment(Some(&path), true, |_| None).unwrap();
+        assert!(!cfg.agent.project_instructions);
+        assert_eq!(cfg.agent.max_iterations, 40);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -684,6 +684,7 @@ async fn show_run_event(event: RunEvent, format: OutputFormat, cancellation: Opt
                 if kind == "text" { print!("{}", value.as_str().unwrap_or("")); std::io::stdout().flush()?; }
                 else if kind == "tool_call" { eprintln!("\nTool: {}", value["name"].as_str().unwrap_or("unknown")); }
                 else if kind == "tool_result" && value["ok"] == false { eprintln!("Tool failed: {}", value["output"]); }
+                else if kind == "instructions" { if let Some(line) = chimera_core::instructions::describe(&value) { eprintln!("{line}"); } }
             }
         },
         RunEvent::Approval { id, call, answer } => {
@@ -754,7 +755,8 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
     } else {None};
     let tools:Arc<dyn ToolRouter>=external.as_ref().map(|p|p.clone() as Arc<dyn ToolRouter>).unwrap_or(tools);
     let config = AgentConfig { max_iterations: cfg.agent.max_iterations,
-        temperature: Some(cfg.provider.temperature), max_tokens: Some(cfg.provider.max_tokens), ..Default::default() };
+        temperature: Some(cfg.provider.temperature), max_tokens: Some(cfg.provider.max_tokens),
+        project_instructions: cfg.agent.project_instructions, ..Default::default() };
     let mut session = SavedSession::create(workspace_root(), &objective).await?;
     output(format, json!({"event":"session","id":session.id,"model":cfg.provider.model,"provider":provider.name()}),
         format!("Session {} · {} · {}",session.id,provider.name(),cfg.provider.model))?;

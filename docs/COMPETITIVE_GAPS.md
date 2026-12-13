@@ -46,7 +46,7 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | # | Gap | Class | Priority | Status at `7190d99` |
 |---|---|---|---|---|
 | 1 | Context compaction | Feature (caution) | P1 | Open |
-| 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Open |
+| 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Done |
 | 3 | Native providers and account sign-in | Feature | P2 | Partly done |
 | 4 | Persistent model selection | Determinism | P1 | Done |
 | 5 | Reasoning-effort control | Determinism | P1 | Open |
@@ -82,6 +82,7 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Needed:** Compaction the harness controls. Record exactly what was summarized, keep the original turns on disk, and allow a policy to turn it off. A model-written summary varies between runs, so it must be logged.
 
 ### 2. Project instruction files
+- **Update, 13 December 2026:** done. `AGENTS.md` and `CHIMERA.md` in the project folder are added to every request, with a 32 KiB cap, and each saved run records which files it loaded (`crates/chimera-core/src/instructions.rs`). A content hash per run is still open and belongs with item 23.
 - **CHIMERA:** A fixed `DEFAULT_SYSTEM_PROMPT` (`crates/chimera-core/src/agent.rs:78`). Nothing loads per-project rules.
 - **Competitors:** Codex reads `AGENTS.md` from the project root down to the working folder (32 KiB default cap). Claude Code loads `CLAUDE.md` at user, project and subfolder level, with `@imports` and `/init`. Gemini CLI uses `GEMINI.md`.
 - **Needed:** Load `AGENTS.md`, plus an optional `CHIMERA.md`, with a size cap. Record its hash with each run.
@@ -258,7 +259,7 @@ Updated 23 October 2026. Items marked done are removed; partly done items keep o
 
 | Step | Items | Why |
 |---|---|---|
-| 1 | 2 | Items 24 and 10 are done; project instruction files are the remaining small daily-use gap |
+| 1 | — | Done: items 2, 10 and 24 |
 | 2 | 21, 7, 8 | Biggest combined safety and usability gain; `/permissions` is a ready home for the rules |
 | 3 | 16, 14 (remaining) | The core enforced guarantees; rewind already covers most of 14 |
 | 4 | 22, 23, 20 | The position no competitor holds |

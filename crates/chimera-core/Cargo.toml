@@ -26,3 +26,4 @@ serde_json.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+globset.workspace = true

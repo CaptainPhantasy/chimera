@@ -1,6 +1,9 @@
 pub mod process;
 pub use process::run_scoped_command;
 
+/// The project's policy file. A sandboxed command may read it, never change it.
+pub const POLICY_FILE: &str = "chimera-policy.json";
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -530,6 +533,27 @@ mod lifecycle_tests {
         // The registry token, when one exists, is an unreadable placeholder.
         let out = run_scoped_command(&root, &root, "cat \"$CARGO_HOME/credentials.toml\" \"$CARGO_HOME/credentials\" 2>/dev/null | wc -c", &HashMap::new(), 10).await.unwrap();
         assert_eq!(out.stdout.trim(), "0");
+        let _ = std::fs::remove_dir_all(root);
+    }
+    /// A command runs under the project's rules and must not be able to rewrite them.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_command_can_read_but_not_change_the_policy_file() {
+        let root = fixture();
+        let rules = "{\"version\":1}";
+        std::fs::write(root.join(POLICY_FILE), rules).unwrap();
+        let out = run_scoped_command(&root, &root, &format!("cat {POLICY_FILE}"), &HashMap::new(), 5).await.unwrap();
+        assert_eq!(out.stdout, rules, "{}", out.stderr);
+        for command in [
+            format!("printf '{{}}' > {POLICY_FILE}"),
+            format!("printf more >> {POLICY_FILE}"),
+            format!("rm -f {POLICY_FILE}"),
+            format!("mv {POLICY_FILE} moved.json"),
+            format!("printf '{{}}' > replacement.json && mv replacement.json {POLICY_FILE}"),
+        ] {
+            let _ = run_scoped_command(&root, &root, &command, &HashMap::new(), 5).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join(POLICY_FILE)).unwrap(), rules, "after: {command}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]

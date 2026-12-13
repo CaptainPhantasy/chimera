@@ -73,6 +73,7 @@ Planning can read the project. File changes and shell commands need approval for
 - **Saved conversations and checkpoints:** return to a discussion, fork it, or restore files you explicitly captured.
 - **Specialist teams:** give a larger job to separate workers with saved scopes and results.
 - **Project instructions:** an `AGENTS.md` in your project is sent with every request, so the model follows your build steps and conventions.
+- **Rules you keep with your code:** a `chimera-policy.json` file denies actions outright and lets the ones you trust run without a prompt.
 - **Project memory and workflows:** keep useful facts and repeat a completed objective under today's permissions.
 - **Background jobs:** schedule work or watch files, then inspect, pause, resume, or cancel it.
 - **Optional connections:** run reviewed browser steps, attach external tool programs, or send reviewed notifications.

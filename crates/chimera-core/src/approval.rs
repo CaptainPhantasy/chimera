@@ -86,8 +86,19 @@ impl PolicyStore {
     pub fn change(&self,update:impl FnOnce(&mut ProjectPolicy)->Result<()>)->Result<ProjectPolicy> {
         self.records.update("settings",|p:&mut ProjectPolicy| { update(p)?; validate(p)?; Ok(p.clone()) })
     }
+    /// The saved settings narrowed by the project's policy file. The file can
+    /// only tighten them: read-only, review of every action, and more disabled tools.
+    pub fn effective(&self)->Result<ProjectPolicy> {
+        let mut policy=self.get()?;
+        if let Some(loaded)=crate::policy_file::load(self.records.root())? {
+            policy.read_only|=loaded.file.read_only;
+            if loaded.file.review==crate::policy_file::Review::Everything && policy.autonomy=="medium" {policy.autonomy="low".into();}
+            policy.disabled_tools.extend(loaded.file.disabled_tools.iter().cloned());
+        }
+        Ok(policy)
+    }
     pub fn check(&self,tool:&str,read_only:bool)->Result<bool> {
-        let policy=self.get()?;
+        let policy=self.effective()?;
         anyhow::ensure!(policy.autonomy!="none","tools are stopped by autonomy none");
         anyhow::ensure!(!policy.disabled_tools.contains(tool),"tool is disabled by project policy: {tool}");
         anyhow::ensure!(!policy.read_only || read_only,"project read-only policy denies: {tool}");

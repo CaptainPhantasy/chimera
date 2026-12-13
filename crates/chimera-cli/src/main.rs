@@ -472,6 +472,21 @@ pub enum PolicyCmd {
     Edit,
     /// Persist supervised or read-only permissions for this project.
     Set { profile: String },
+    /// Review the allow rules in chimera-policy.json and put them in force.
+    Trust,
+    /// Stop applying the allow rules in chimera-policy.json. Deny rules stay.
+    Untrust,
+    /// Say what the rules decide for one action, without running it.
+    Check {
+        /// Tool name, for example bash or write_file.
+        tool: String,
+        /// The path the tool would act on.
+        #[arg(long)]
+        path: Option<String>,
+        /// The command the tool would run.
+        #[arg(long)]
+        command: Option<String>,
+    },
 }
 
 // ----- Autonomy -----
@@ -590,7 +605,7 @@ fn output(format: OutputFormat, value: Value, human: impl AsRef<str>) -> Result<
 fn policy(profile: Option<&str>, plan: bool) -> Result<chimera_tools::ToolPolicy> {
     anyhow::ensure!(matches!(profile, None | Some("supervised") | Some("read-only")),
         "unknown policy. Choose supervised or read-only with --profile");
-    let saved=chimera_core::approval::PolicyStore::new(workspace_root()).get()?;
+    let saved=chimera_core::approval::PolicyStore::new(workspace_root()).effective()?;
     Ok(if plan || profile == Some("read-only") || saved.read_only { chimera_tools::ToolPolicy::read_only() }
        else { chimera_tools::ToolPolicy::supervised() })
 }
@@ -685,6 +700,7 @@ async fn show_run_event(event: RunEvent, format: OutputFormat, cancellation: Opt
                 else if kind == "tool_call" { eprintln!("\nTool: {}", value["name"].as_str().unwrap_or("unknown")); }
                 else if kind == "tool_result" && value["ok"] == false { eprintln!("Tool failed: {}", value["output"]); }
                 else if kind == "instructions" { if let Some(line) = chimera_core::instructions::describe(&value) { eprintln!("{line}"); } }
+                else if kind == "policy" { eprintln!("{}", chimera_core::policy_file::describe_decision(&value)); }
             }
         },
         RunEvent::Approval { id, call, answer } => {
@@ -953,9 +969,67 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
             output(format, json!({"tool":name,"registered":true}), format!("{name}: registered. Execution requires a permitted call."))
         }
         Command::Policy { cmd: PolicyCmd::Show } => {
-            let saved=chimera_core::approval::PolicyStore::new(workspace_root()).get()?;
-            output(format, json!({"saved":saved,"effective_read_only":effective.read_only,"writes_require_exact_approval":true,"network":false}),
-                format!("Read only: {}. Action review: {}. Disabled tools: {}. Changes and shell commands always require exact approval.",effective.read_only,saved.autonomy,saved.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", ")))
+            use chimera_core::policy_file::{self, POLICY_FILE};
+            let store=chimera_core::approval::PolicyStore::new(workspace_root());
+            let saved=store.get()?;
+            let now=store.effective()?;
+            let rules=policy_file::load(&workspace_root())?;
+            let file_text=match &rules {
+                None => format!("No {POLICY_FILE} in this project."),
+                Some(loaded) => {
+                    let allow=loaded.file.allow_rules().count();
+                    let state=if allow==0 {"no allow rules"} else if loaded.trusted {"allow rules in force"} else {"allow rules NOT in force until you run `chimera policy trust`"};
+                    let mut lines=vec![format!("{POLICY_FILE}: {} deny rule(s), {allow} allow rule(s); {state}.",loaded.file.deny_rules().count())];
+                    lines.extend(loaded.file.rules.iter().enumerate().map(|(index,rule)|format!("  {}. {}",index+1,rule.describe())));
+                    lines.join("\n")
+                }
+            };
+            output(format, json!({"saved":saved,"effective":now,"effective_read_only":effective.read_only,"writes_require_exact_approval":rules.as_ref().is_none_or(|loaded|!loaded.trusted || loaded.file.allow_rules().count()==0),"network":false,
+                "policy_file":rules.as_ref().map(|loaded|json!({"name":POLICY_FILE,"trusted":loaded.trusted,"rules":loaded.file.rules,"read_only":loaded.file.read_only,"review":loaded.file.review,"disabled_tools":loaded.file.disabled_tools}))}),
+                format!("Read only: {}. Action review: {}. Disabled tools: {}. Changes and shell commands require exact approval unless a trusted allow rule covers them.\n{file_text}",effective.read_only,now.autonomy,now.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", ")))
+        }
+        Command::Policy { cmd: PolicyCmd::Check { tool, path, command } } => {
+            use chimera_core::policy_file::{self, Verdict, POLICY_FILE};
+            let root=workspace_root().canonicalize()?;
+            let mut args=serde_json::Map::new();
+            if let Some(path)=path {args.insert("path".into(),json!(path));}
+            if let Some(command)=command {args.insert("command".into(),json!(command));}
+            let call=chimera_tools::ToolCall {tool:tool.clone(),args:Value::Object(args),world:None,requested_by:uuid::Uuid::new_v4()};
+            let rules=policy_file::load(&root)?;
+            let verdict=rules.as_ref().map(|loaded|loaded.evaluate(&call,&root)).unwrap_or(Verdict::Ask);
+            let (decision,rule,text)=match &verdict {
+                Verdict::Deny {rule,reason} => ("deny",Some(*rule),format!("Denied by rule {rule} in {POLICY_FILE}: {reason}")),
+                Verdict::Allow {rule} => ("allow",Some(*rule),format!("Allowed without a prompt by rule {rule} in {POLICY_FILE}.")),
+                Verdict::Ask if rules.as_ref().is_some_and(|loaded|!loaded.trusted && loaded.file.allow_rules().count()>0) =>
+                    ("ask",None,format!("No rule decides; the usual review applies. The allow rules in {POLICY_FILE} are not in force until you run `chimera policy trust`.")),
+                Verdict::Ask => ("ask",None,"No rule decides; the usual review applies.".to_string()),
+            };
+            output(format, json!({"tool":tool,"decision":decision,"rule":rule,"policy_file_present":rules.is_some(),"trusted":rules.as_ref().map(|loaded|loaded.trusted)}), text)
+        }
+        Command::Policy { cmd: PolicyCmd::Untrust } => {
+            chimera_core::policy_file::revoke_trust(&workspace_root())?;
+            output(format, json!({"trusted":false}), "Allow rules are no longer in force. Deny rules and other limits still apply.")
+        }
+        Command::Policy { cmd: PolicyCmd::Trust } => {
+            use chimera_core::policy_file::{self, POLICY_FILE};
+            let root=workspace_root();
+            let loaded=policy_file::load(&root)?.with_context(||format!("this project has no {POLICY_FILE}"))?;
+            if loaded.trusted {
+                return output(format, json!({"trusted":true,"changed":false}), format!("{POLICY_FILE} is already trusted; nothing changed."));
+            }
+            let allow:Vec<String>=loaded.file.allow_rules().map(|(index,rule)|format!("  {}. {}",index+1,rule.describe())).collect();
+            anyhow::ensure!(!allow.is_empty(),"{POLICY_FILE} has no allow rules, so there is nothing to trust; its deny rules and limits already apply");
+            // Only a person at a terminal can put allow rules in force.
+            anyhow::ensure!(matches!(format,OutputFormat::Human) && std::io::stdin().is_terminal(),"trusting allow rules requires an interactive terminal so you can review them");
+            eprintln!("These actions would run without asking (commands still run inside the sandbox):\n{}\nTrust this version of {POLICY_FILE}? Any later change to the file withdraws it. Type yes or no:",allow.join("\n"));
+            let line=tokio::select! {
+                result=read_prompt_line()=>result?,
+                _=tokio::signal::ctrl_c()=>anyhow::bail!("cancelled; nothing changed"),
+                _=tokio::time::sleep(std::time::Duration::from_secs(300))=>anyhow::bail!("the question expired; nothing changed"),
+            };
+            anyhow::ensure!(line.trim()=="yes","not trusted; nothing changed");
+            policy_file::trust(&root,&loaded.text)?;
+            output(format, json!({"trusted":true,"changed":true,"allow_rules":allow.len()}), format!("Trusted. {} allow rule(s) are in force for this exact version of {POLICY_FILE}.",allow.len()))
         }
         other => commands::execute(other, format, profile).await,
     }

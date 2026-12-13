@@ -214,9 +214,42 @@ Replace `ACTION_ID` with a pending identifier. `approve next` opens review of th
 
 `autonomy set none` stops agent tools. `low` asks before every tool; `medium` asks before changes and commands. Higher automatic permissions are unavailable. `leash all` selects review of every action. A disabled tool remains disabled until explicitly enabled.
 
-In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools and pending approvals in one panel, and changes them through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
+In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools, pending approvals and the policy file's rules in one panel, and changes the saved settings through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
 
 Files read before an edit are checked for intervening changes. Original file contents are preserved for recovery. Tools have project and private-data boundaries; an approval does not grant unrestricted access to the machine or network.
+
+### The policy file
+
+Keep rules for the agent in a `chimera-policy.json` file in your project folder, next to your code. Deny rules stop an action before anyone is asked. Allow rules let a named action run without a prompt.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"effect": "deny", "tool": "bash", "command": "git push *", "reason": "pushes are done by hand"},
+    {"effect": "deny", "tool": "*_file", "path": "migrations/**"},
+    {"effect": "allow", "tool": "bash", "command": "cargo test *"},
+    {"effect": "allow", "tool": "edit_file", "path": "src/**"}
+  ]
+}
+```
+
+Each rule names a `tool` and may add a `path` or a `command`. `reason` is shown when the rule decides. A rule with neither applies to every call of that tool. `*` in a tool name or command matches any run of characters. Paths are relative to the project: `*` stays inside one folder and `**` crosses folders. A command pattern that ends in a space and `*`, such as `cargo test *`, also matches the command with no arguments.
+
+How rules are applied:
+
+- **Deny wins.** A deny rule applies as soon as the file exists, and nothing overrides it.
+- **Allow rules need your trust.** They do nothing until you review them and trust that exact version of the file: run `chimera policy trust` in a terminal, or choose the policy file row in `/permissions`. Any later change to the file, even one character, withdraws the trust until you review it again. A cloned or pulled project therefore cannot grant itself anything.
+- **Everything else is reviewed as before.**
+- **An allow rule matches one plain command only.** A command that contains `;`, `&`, `|`, `<`, `>`, `$`, backticks, brackets, wildcards or a line break is always reviewed, so `cargo test; rm -rf src` is not covered by `cargo test *`.
+- **An allow rule trusts the program with any arguments you allow.** Allowed commands still run inside the sandbox, with no network.
+- **Deny rules for commands are a guard-rail.** They match the whole command and each part of a chain such as `a && b`, but a command can be written in ways a pattern does not catch. Review and the sandbox remain the enforcement.
+- **The agent cannot change the file.** The file tools refuse to write it, and the sandbox makes it read-only for commands.
+- **A file that cannot be read as rules stops requests** with a message, so a typing mistake never silently removes your deny rules.
+
+The file can also tighten the saved settings. `"read_only": true` denies changes and commands, `"review": "everything"` asks before every tool call, and `"disabled_tools": ["bash"]` turns tools off. These only narrow, so they apply without trust.
+
+`chimera policy show` prints the settings and rules in force. `chimera policy check TOOL --path PATH` or `--command "COMMAND"` says what the rules decide for one action without running it. `chimera policy untrust` withdraws the allow rules. Chat and the ordinary terminal say when a rule allowed or denied an action, and the saved conversation records it.
 
 Scripts can use `--format json`. Without interactive review, an action is normally denied. `CHIMERA_WAIT_APPROVAL=1` lets an ordinary run wait for an exact decision from another terminal in the same project. A program reading structured output must still inspect the final result and process exit status.
 

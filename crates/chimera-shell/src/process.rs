@@ -175,6 +175,8 @@ fn sandboxed_command(
     let protected =
         r#"(regex #"(^|/)(\.env($|\.)|\.ssh(/|$)|\.aws(/|$)|\.codex(/|$)|\.supercache(/|$))")"#;
     let private_state = serde_json::to_string(&root.join(".chimera").to_string_lossy())?;
+    // The rules a command runs under are not the command's to change.
+    let policy_file = serde_json::to_string(&root.join(crate::POLICY_FILE).to_string_lossy())?;
     // Deny .chimera anywhere below the scoped root, not only at its top
     // level; a root that itself lives beneath .chimera/worlds is unaffected
     // because the pattern only matches .chimera components after the root.
@@ -235,6 +237,7 @@ fn sandboxed_command(
 (allow file-write* (literal "/dev/null"))
 (deny file-read* file-write* {protected} (subpath {private_state}) {private_descendants})
 (deny file-write* (regex #"(^|/)(\.git|\.agents)(/|$)"))
+(deny file-write* (literal {policy_file}))
 (deny file-write-unlink)
 (deny network*)
 "#
@@ -309,6 +312,15 @@ fn sandboxed_command(
             ]),
             linux::Guard::ReadOnly => {}
         }
+    }
+    // The rules a command runs under are not the command's to change.
+    let policy_file = root.join(crate::POLICY_FILE);
+    if writable && std::fs::symlink_metadata(&policy_file).is_ok_and(|entry| entry.is_file()) {
+        push(&[
+            "--ro-bind".as_ref(),
+            policy_file.as_os_str(),
+            policy_file.as_os_str(),
+        ]);
     }
     // Approved toolchain access, as on macOS: a standard rustup install lives
     // outside the project, so cargo needs it read-only plus its download

@@ -287,7 +287,7 @@ impl Drop for CancelApproval {
 impl ToolRouter for SavedRouter {
     async fn input_schema(&self,tool:&str)->Result<Option<Value>> {self.inner.input_schema(tool).await}
     async fn list(&self) -> Result<Vec<ToolDescriptor>> {
-        let policy=crate::approval::PolicyStore::new(self.root.clone()).get()?;
+        let policy=crate::approval::PolicyStore::new(self.root.clone()).effective()?;
         Ok(self.inner.list().await?.into_iter().filter(|t| policy.autonomy!="none" && !policy.disabled_tools.contains(&t.name) && (!policy.read_only || t.read_only)).collect())
     }
     async fn healthcheck(&self, tool: &str) -> Result<bool> { self.inner.healthcheck(tool).await }
@@ -297,8 +297,28 @@ impl ToolRouter for SavedRouter {
         let descriptor=self.inner.list().await?.into_iter().find(|t|t.name==call.tool).context("unknown or unavailable tool")?;
         let policy=PolicyStore::new(self.root.clone());
         let review_every_action=policy.check(&call.tool,descriptor.read_only)?;
+        // The project's policy file is read for every call, so an edit or a
+        // withdrawn trust applies to the very next action. An unusable file
+        // is an error here: a broken rule list never counts as "no rules".
+        use crate::policy_file::{self,Verdict,POLICY_FILE};
+        anyhow::ensure!(descriptor.read_only || !policy_file::targets_policy_file(&call,&self.root),
+            "{POLICY_FILE} holds the rules this agent runs under, so only you can change it");
+        let verdict=policy_file::load(&self.root)?.map(|rules|rules.evaluate(&call,&self.root)).unwrap_or(Verdict::Ask);
+        if let Verdict::Deny {rule,reason}=&verdict {
+            self.store.append_event(self.session, SessionEvent::Custom {key:"policy_denied".into(),payload:json!({"tool":call.tool,"rule":rule,"reason":reason})}).await?;
+            let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"denied","tool":call.tool,"rule":rule,"reason":reason})}).await;
+            anyhow::bail!("denied by rule {rule} in {POLICY_FILE}: {reason}");
+        }
+        let allowed_by_rule=match verdict {Verdict::Allow {rule}=>Some(rule),_=>None};
         let inner_approval=self.inner.approval_required(&call).await?;
-        if review_every_action || inner_approval {
+        if let (Some(rule),true)=(allowed_by_rule,review_every_action || inner_approval) {
+            // A trusted allow rule stands in for the prompt. The action is
+            // recorded and shown, and still runs inside the sandbox.
+            self.store.append_event(self.session, SessionEvent::Custom {key:"policy_allowed".into(),payload:json!({"tool":call.tool,"rule":rule,"action":crate::approval::display_value(call.args.clone())})}).await?;
+            let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"allowed","tool":call.tool,"rule":rule})}).await;
+            policy.check(&call.tool,descriptor.read_only)?;
+            if inner_approval {self.inner.approve_once(&call).await?;}
+        } else if review_every_action || inner_approval {
             let approvals=ApprovalStore::new(self.root.clone());
             let pending=approvals.request(self.session,call.clone(),std::time::Duration::from_secs(300))?;
             let id=pending.id;
@@ -589,6 +609,100 @@ mod tests {
         let state=saved.store.load(saved.id).await.unwrap();assert!(!state.active);
         assert!(state.events.iter().any(|event|matches!(event,SessionEvent::Custom {key,payload} if key=="run_outcome" && payload["outcome"]=="failed")));
         assert_eq!(saved.messages.iter().filter(|m|m.content.as_deref()==Some("memory failure")).count(),1);
+    }
+    /// Asks for one write per request, to the path named in the request, then finishes.
+    struct WriteNamedFile;
+    #[async_trait::async_trait]
+    impl LlmProvider for WriteNamedFile {
+        fn name(&self) -> &str { "controlled-policy-test" }
+        async fn complete(&self, request: &CompletionRequest) -> std::result::Result<CompletionResponse,LlmError> {
+            let last_user = request.messages.iter().rposition(|m| m.role == chimera_llm::Role::User).unwrap();
+            if request.messages[last_user..].iter().any(|m| m.role == chimera_llm::Role::Tool) {
+                return Ok(CompletionResponse { content: Some("finished".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });
+            }
+            let path = request.messages[last_user].content.clone().unwrap();
+            Ok(CompletionResponse { content: None, tool_calls: vec![chimera_llm::ToolCall { id: format!("write-{last_user}"), kind: "function".into(), function: chimera_llm::FunctionCall { name: "write_file".into(), arguments: json!({"path":path,"content":"written by the agent"}).to_string() } }], finish_reason: Some("tool_calls".into()), usage: None })
+        }
+    }
+    #[tokio::test]
+    async fn policy_file_rules_decide_before_any_prompt_and_only_trusted_rules_allow() {
+        use crate::policy_file::{self, POLICY_FILE};
+        let project = root().canonicalize().unwrap();
+        for folder in ["src", "migrations", "notes"] { std::fs::create_dir(project.join(folder)).unwrap(); }
+        let rules = r#"{"version":1,"rules":[
+            {"effect":"deny","tool":"write_file","path":"migrations/**","reason":"schema changes are made by hand"},
+            {"effect":"allow","tool":"write_file","path":"src/**"}]}"#;
+        std::fs::write(project.join(POLICY_FILE), rules).unwrap();
+        let mut saved = SavedSession::create(project.clone(), "policy").await.unwrap();
+        let tools: Arc<dyn ToolRouter> = Arc::new(chimera_tools::DefaultToolRouter::new(Some(project.clone())));
+        // The display answers every prompt with "no" and records what it was asked and told.
+        let (events, mut receive) = event_channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let (seen_prompts, seen_notices) = (prompts.clone(), notices.clone());
+        tokio::spawn(async move {
+            while let Some(event) = receive.recv().await {
+                match event {
+                    RunEvent::Approval { call, answer, .. } => { seen_prompts.lock().unwrap().push(call.args["path"].as_str().unwrap().to_string()); let _ = answer.send(false); }
+                    RunEvent::Update { kind, value } if kind == "policy" => seen_notices.lock().unwrap().push(value),
+                    _ => {}
+                }
+            }
+        });
+        macro_rules! ask { ($path:expr) => {
+            saved.run(&WriteNamedFile, tools.clone(), "test", $path, &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap()
+        }; }
+
+        // 1. A deny rule refuses at once: no prompt, no file.
+        ask!("migrations/001.sql");
+        assert!(!project.join("migrations/001.sql").exists());
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // 2. An allow rule in a file nobody has trusted changes nothing: the person is still asked.
+        ask!("src/untrusted.rs");
+        assert_eq!(*prompts.lock().unwrap(), ["src/untrusted.rs"]);
+        assert!(!project.join("src/untrusted.rs").exists());
+
+        // 3. After the person trusts this exact file, the rule allows the write without a prompt.
+        policy_file::trust(&project, rules).unwrap();
+        ask!("src/trusted.rs");
+        assert_eq!(prompts.lock().unwrap().len(), 1, "no new prompt for an allowed action");
+        assert_eq!(std::fs::read_to_string(project.join("src/trusted.rs")).unwrap(), "written by the agent");
+
+        // 4. Outside the rule the usual review still applies, and deny still wins.
+        ask!("notes/todo.md");
+        assert_eq!(prompts.lock().unwrap().len(), 2);
+        assert!(!project.join("notes/todo.md").exists());
+        ask!("migrations/002.sql");
+        assert!(!project.join("migrations/002.sql").exists());
+        assert_eq!(prompts.lock().unwrap().len(), 2);
+
+        // 5. The agent cannot rewrite its own rules, with or without a prompt.
+        ask!(POLICY_FILE);
+        assert_eq!(std::fs::read_to_string(project.join(POLICY_FILE)).unwrap(), rules);
+        assert_eq!(prompts.lock().unwrap().len(), 2);
+
+        // 6. Any change to the file withdraws the allow rules until it is trusted again.
+        std::fs::write(project.join(POLICY_FILE), rules.replace("src/**", "**")).unwrap();
+        ask!("src/after-edit.rs");
+        assert_eq!(prompts.lock().unwrap().len(), 3);
+        assert!(!project.join("src/after-edit.rs").exists());
+
+        // 7. A file that cannot be read as rules stops the request instead of counting as no rules.
+        std::fs::write(project.join(POLICY_FILE), "{ not rules").unwrap();
+        let broken = saved.run(&WriteNamedFile, tools.clone(), "test", "src/broken-rules.rs", &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await;
+        assert!(format!("{:#}", broken.unwrap_err()).contains("chimera-policy.json is not valid"));
+        assert!(!project.join("src/broken-rules.rs").exists());
+        assert_eq!(prompts.lock().unwrap().len(), 3);
+
+        // The display was told about each rule decision, and the session recorded them.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let decisions: Vec<String> = notices.lock().unwrap().iter().map(|v| format!("{} rule {}", v["decision"].as_str().unwrap(), v["rule"])).collect();
+        assert_eq!(decisions, ["denied rule 1", "allowed rule 2", "denied rule 1"]);
+        let state = saved.store.load(saved.id).await.unwrap();
+        let recorded: Vec<&str> = state.events.iter().filter_map(|event| match event { SessionEvent::Custom { key, .. } if key.starts_with("policy_") => Some(key.as_str()), _ => None }).collect();
+        assert_eq!(recorded, ["policy_denied", "policy_allowed", "policy_denied"]);
     }
     #[tokio::test]
     async fn a_turn_that_edits_files_is_snapshotted_for_rewind() {

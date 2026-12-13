@@ -1317,6 +1317,7 @@ async fn run_screen(
                             }
                             "iteration" => tui.status.iteration = value.as_u64().or_else(|| value["n"].as_u64()).unwrap_or(0) as usize,
                             // Shown when it first applies and again only when it changes.
+                            "policy" => tui.notice(&chimera_core::policy_file::describe_decision(&value)),
                             "instructions" => if let Some(line) = chimera_core::instructions::describe(&value) {
                                 if instructions_shown != line { tui.notice(&line); instructions_shown = line; }
                             },

@@ -51,8 +51,8 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | 4 | Persistent model selection | Determinism | P1 | Done |
 | 5 | Reasoning-effort control | Determinism | P1 | Open |
 | 6 | Continue / new conversation in chat | Feature | P1 | Mostly done |
-| 7 | Persistent allow/deny rules | Determinism | P0 | Open |
-| 8 | One unified permission mode | Determinism | P0 | Partly done |
+| 7 | Persistent allow/deny rules | Determinism | P0 | Done |
+| 8 | One unified permission mode | Determinism | P0 | Mostly done |
 | 9 | Linux and Windows sandbox | Feature | P1 | Linux done |
 | 10 | Diff preview in approvals | Feature | P0 | Done in chat |
 | 11 | `@file` mentions with fuzzy search | Determinism | P1 | Open |
@@ -65,7 +65,7 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | 18 | Helper agents from chat | Feature (caution) | P3 | Open |
 | 19 | Editor integration | Feature | P3 | Open |
 | 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Open |
-| 21 | Single policy-as-code file | Determinism | P0 | Open |
+| 21 | Single policy-as-code file | Determinism | P0 | Done |
 | 22 | Verification gates on completion | Determinism | P0 | Open |
 | 23 | Run manifest and reproducible replay | Determinism | P0 | Open |
 | 24 | Documentation claims match the build | Credibility | P0 | Done |
@@ -109,11 +109,13 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Still needed:** `/new` inside chat and `chimera tui --continue`.
 
 ### 7. Persistent allow/deny rules
+- **Update, 13 December 2026:** done. `chimera-policy.json` holds allow and deny rules by tool, path and command (`crates/chimera-core/src/policy_file.rs`). Deny wins; allow rules need a confirmed trust of the exact file text.
 - **CHIMERA:** Each approval covers one exact action and expires after 5 minutes (`crates/chimera-core/src/approval.rs:52`). There's no "always allow this command".
 - **Competitors:** Claude Code has "Yes, and don't ask again" and `settings.json` rules such as `Bash(npm test:*)` and `Edit(src/**)`. Codex lets edits inside the workspace sandbox run without asking.
 - **Needed:** Allow and deny rules by tool, path and command pattern, versioned in the repo. Deny rules always win. Keep exact-action approval for anything no rule covers. This also cuts the number of prompts people end up approving without reading.
 
 ### 8. One unified permission mode
+- **Update, 13 December 2026:** mostly done. The policy file can set read-only, review-everything and disabled tools, and `/permissions` and `chimera policy show` display the combined result. The older `policy`, `autonomy` and `leash` commands still exist as separate saved settings, and the status bar does not show the combined mode.
 - **CHIMERA (updated):** `/permissions` now shows autonomy, project read-only, disabled tools and pending approvals in one panel. Widening access asks for confirmation; narrowing applies at once (`crates/chimera-tui/src/permissions.rs`). The underlying controls are unchanged, though: separate settings, with `medium` the highest autonomy and `full` rejected (`crates/chimera-core/src/approval.rs` tests).
 - **Competitors:** Claude Code cycles normal → accept-edits → plan with Shift+Tab. Codex has `--full-auto` and `/approvals`. Gemini CLI has `--approval-mode auto_edit` and `--yolo`.
 - **Still needed:** One mode switch, backed by the policy file (item 21), with the effective mode visible in the status bar.
@@ -185,6 +187,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 These turn the existing supervision features into guarantees the harness enforces by default. Some competitors let users build parts of this themselves (for example, a Claude Code Stop hook that blocks completion until tests pass). None known to this review ships it built in.
 
 ### 21. Single policy-as-code file
+**Update, 13 December 2026:** done as `chimera-policy.json`, in JSON rather than TOML so no new dependency was needed. The trusted file text is recorded for each project; a per-run hash is still open and belongs with item 23.
+
 Replace `policy`, `autonomy`, `leash` and `--profile` with one versioned file (for example `.chimera/policy.toml`) holding modes plus allow/deny rules. The harness evaluates it the same way every time and records its hash with each run. Items 7 and 8 depend on this.
 
 ### 22. Verification gates on completion

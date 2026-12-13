@@ -3,6 +3,7 @@ pub mod scheduler;
 pub mod skill;
 pub mod agent;
 pub mod instructions;
+pub mod policy_file;
 pub mod runtime;
 pub mod approval;
 pub mod external_tools;

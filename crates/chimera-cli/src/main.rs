@@ -83,6 +83,14 @@ pub enum Command {
         /// Run tools inside this saved execution environment.
         #[arg(long)]
         world: Option<String>,
+        /// Nobody is watching: never ask. An action no allow rule covers is
+        /// refused, and the model is told so.
+        #[arg(long, conflicts_with = "interactive")]
+        unattended: bool,
+        /// The permissions for this unattended run: a policy file whose allow
+        /// rules, completion checks and hooks are in force for this run only.
+        #[arg(long, value_name = "FILE", requires = "unattended")]
+        policy: Option<std::path::PathBuf>,
     },
     Plan {
         /// The objective description.
@@ -754,10 +762,31 @@ async fn show_run_event(event: RunEvent, format: OutputFormat, cancellation: Opt
 }
 
 async fn run_objective(objective: String, mode: ExecutionMode, format: OutputFormat, profile: Option<&str>) -> Result<()> {
-    run_objective_with_tools(objective,mode,format,profile,None,None).await
+    run_objective_with_tools(objective,mode,format,profile,None,None,Unattended::default()).await
 }
 
-async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format: OutputFormat, profile: Option<&str>,mcp_config:Option<std::path::PathBuf>,world:Option<String>) -> Result<()> {
+/// How `chimera run --unattended` was asked to run.
+#[derive(Default)]
+struct Unattended { on: bool, policy: Option<std::path::PathBuf> }
+
+/// The request ended without an error but is not done: the work limit was
+/// reached or the completion checks did not pass. The process exits with 2.
+#[derive(Debug)]
+struct Unfinished(String);
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for Unfinished {}
+/// Exit status for a request that ended unfinished.
+const EXIT_UNFINISHED: u8 = 2;
+
+async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format: OutputFormat, profile: Option<&str>,mcp_config:Option<std::path::PathBuf>,world:Option<String>,unattended:Unattended) -> Result<()> {
+    // The declared policy is read once, before anything else can touch the project.
+    if let Some(file)=&unattended.policy {
+        let declared=chimera_core::policy_file::declare(&workspace_root(),file)?;
+        output(format, json!({"event":"policy_declared","file":file,"allow_rules":declared.file.allow_rules().count(),"deny_rules":declared.file.deny_rules().count(),"completion_checks":declared.file.gates.len(),"hooks":declared.file.hooks.count()}),
+            format!("Permissions for this run come from {}: {} allow rule(s), {} deny rule(s), {} completion check(s), {} hook(s).",file.display(),declared.file.allow_rules().count(),declared.file.deny_rules().count(),declared.file.gates.len(),declared.file.hooks.count()))?;
+    }
     // Install before publishing a session or starting work. Creating the
     // ctrl_c future inside select leaves a gap before its first poll.
     #[cfg(unix)]
@@ -781,6 +810,7 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
         project_instructions: cfg.agent.project_instructions,
         context_window: cfg.provider.context_window(), compaction: cfg.agent.compaction.parse()?, stop_on_tool_failure: cfg.agent.stop_on_tool_failure, ..Default::default() };
     let mut session = SavedSession::create(workspace_root(), &objective).await?;
+    session.unattended = unattended.on;
     output(format, json!({"event":"session","id":session.id,"model":cfg.provider.model,"provider":provider.name()}),
         format!("Session {} · {} · {}",session.id,provider.name(),cfg.provider.model))?;
     let (events, mut receive) = chimera_core::runtime::event_channel();
@@ -838,7 +868,9 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
         DoneReason::GateFailed => result.error.clone().unwrap_or_else(|| "The completion checks did not pass. The request is unfinished; progress was saved.".into()),
         DoneReason::Error => result.error.clone().unwrap_or_else(|| "Run failed; progress was saved.".into()),
     };
-    output(format, json!({"event":"result","session":session.id,"success":success,"result":result}), &message)?;
+    let unfinished = matches!(result.done_reason, DoneReason::MaxIterations | DoneReason::GateFailed);
+    output(format, json!({"event":"result","session":session.id,"success":success,"unfinished":unfinished,"result":result}), &message)?;
+    if unfinished { return Err(Unfinished(message).into()); }
     anyhow::ensure!(success, "{message}");
     Ok(())
 }
@@ -876,12 +908,12 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
             output(format, json!({"version":env!("CARGO_PKG_VERSION"),"workspace":workspace_root(),"sessions":sessions,"policy":if effective.read_only {"read-only"} else {"supervised"}}),
                 format!("CHIMERA {}\nWorkspace: {}\nSaved conversations: {}\nPolicy: {}",env!("CARGO_PKG_VERSION"),workspace_root().display(),sessions.len(),if effective.read_only {"read-only"} else {"supervised"}))
         }
-        Command::Run { objective, interactive, mcp_config, world } => {
+        Command::Run { objective, interactive, mcp_config, world, unattended, policy } => {
             if interactive {
                 anyhow::ensure!(mcp_config.is_none() && world.is_none(),"external tools and saved environments currently use ordinary terminal run; omit --interactive");
                 anyhow::ensure!(matches!(format, OutputFormat::Human), "the interactive screen requires --format human");
                 chimera_tui::runner::run_saved_interactive(Some(objective), None, profile).await
-            } else { run_objective_with_tools(objective, ExecutionMode::Run, format, profile.as_deref(),mcp_config,world).await }
+            } else { run_objective_with_tools(objective, ExecutionMode::Run, format, profile.as_deref(),mcp_config,world,Unattended { on: unattended, policy }).await }
         }
         Command::Plan { objective } => run_objective(objective, ExecutionMode::Plan, format, profile.as_deref()).await,
         Command::Tui { objective } => {
@@ -1074,11 +1106,12 @@ async fn main() -> std::process::ExitCode {
     match dispatch_with_options(cli.command, cli.format, cli.profile).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            let unfinished = error.downcast_ref::<Unfinished>().is_some();
             match cli.format {
-                OutputFormat::Json => println!("{}",json!({"success":false,"error":format!("{error:#}")})),
-                OutputFormat::Human => eprintln!("Error: {error:#}"),
+                OutputFormat::Json => println!("{}",json!({"success":false,"unfinished":unfinished,"error":format!("{error:#}")})),
+                OutputFormat::Human => eprintln!("{}: {error:#}", if unfinished { "Unfinished" } else { "Error" }),
             }
-            std::process::ExitCode::FAILURE
+            if unfinished { std::process::ExitCode::from(EXIT_UNFINISHED) } else { std::process::ExitCode::FAILURE }
         }
     }
 }
@@ -1146,6 +1179,29 @@ mod tests {
         assert!(matches!(cli.command, Command::Daemon { cmd: DaemonCmd::Start }));
         let cli = parse(&["daemon", "stop"]);
         assert!(matches!(cli.command, Command::Daemon { cmd: DaemonCmd::Stop }));
+    }
+
+    #[test]
+    fn unattended_runs_name_their_policy_and_cannot_be_interactive() {
+        match parse(&["run", "--unattended", "--policy", "ci/policy.json", "fix auth"]).command {
+            Command::Run { unattended, policy, interactive, .. } => {
+                assert!(unattended && !interactive);
+                assert_eq!(policy.as_deref(), Some(std::path::Path::new("ci/policy.json")));
+            }
+            _ => panic!("expected run"),
+        }
+        match parse(&["run", "fix auth"]).command {
+            Command::Run { unattended, policy, .. } => assert!(!unattended && policy.is_none()),
+            _ => panic!("expected run"),
+        }
+        let refused = |args: &[&str]| Cli::try_parse_from(std::iter::once("chimera").chain(args.iter().copied())).is_err();
+        // A policy file grants things, so it is accepted only for a run nobody can be asked about.
+        assert!(refused(&["run", "--policy", "ci/policy.json", "fix auth"]));
+        assert!(refused(&["run", "--unattended", "--interactive", "fix auth"]));
+        // An unfinished request has its own exit status and message type.
+        let error: anyhow::Error = Unfinished("checks failed".into()).into();
+        assert!(error.downcast_ref::<Unfinished>().is_some());
+        assert_eq!(EXIT_UNFINISHED, 2);
     }
 
     #[test]

@@ -1,0 +1,87 @@
+# Example: run CHIMERA on a pull request without anyone watching.
+#
+# Copy this file to .github/workflows/chimera.yml in your project, and copy
+# ci-policy.json next to it (or anywhere in the repository). Then:
+#   - add a repository secret CHIMERA_API_KEY for your model service, and
+#   - set the repository variables CHIMERA_BASE_URL and CHIMERA_MODEL.
+#
+# What the run may do is decided by ci-policy.json, not by the model. Any
+# action that file does not allow is refused at once, and the model is told.
+# The run passes only when the model finishes and the file's completion
+# checks pass. Exit status: 0 done, 2 unfinished (checks failed or work
+# limit reached), 1 error.
+#
+# This example builds CHIMERA from source. Change CHIMERA_REF to the release
+# tag you want once one exists for Linux.
+name: chimera
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: What CHIMERA should do
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CHIMERA_REF: main
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Every shell command CHIMERA runs is inside Bubblewrap on Linux, with no
+      # network. Ubuntu runners block the user namespaces it needs unless this
+      # setting is off.
+      - name: Install Bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / /bin/true
+
+      - name: Install CHIMERA
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          cargo +1.98.0 install --locked --git https://github.com/CaptainPhantasy/chimera --branch "$CHIMERA_REF" chimera-cli
+
+      # Checks run inside the sandbox, which has no network, so fetch what
+      # they need first. Replace this with your project's own setup.
+      - name: Fetch dependencies for the checks
+        run: cargo fetch --locked
+
+      - name: Run CHIMERA
+        env:
+          CHIMERA_BASE_URL: ${{ vars.CHIMERA_BASE_URL }}
+          CHIMERA_MODEL: ${{ vars.CHIMERA_MODEL }}
+          CHIMERA_API_KEY: ${{ secrets.CHIMERA_API_KEY }}
+          REQUEST: ${{ github.event.inputs.request || 'Review the change in this pull request. Fix failing tests or lint you find, and explain what you changed.' }}
+        run: |
+          set +e
+          chimera --format json run --unattended --policy .github/workflows/ci-policy.json "$REQUEST" > chimera.jsonl
+          status=$?
+          set -e
+          # The last line is the result: success, unfinished, and the answer or error.
+          tail -n 1 chimera.jsonl | jq '{success, unfinished, done_reason: .result.done_reason, answer: .result.final_answer, error: (.result.error // .error)}'
+          exit $status
+
+      # The full record: every tool call, every refusal, every check and hook.
+      - name: Keep the run record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chimera-run
+          path: |
+            chimera.jsonl
+            .chimera/sessions/
+          if-no-files-found: ignore
+
+      - name: Show what changed
+        if: always()
+        run: git status --short && git diff --stat

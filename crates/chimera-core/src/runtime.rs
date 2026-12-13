@@ -76,6 +76,9 @@ pub struct SavedSession {
     pub store: Arc<FileSessionStore>,
     pub messages: Vec<Message>,
     root: PathBuf,
+    /// Nobody is watching: an action that would need a person's approval is
+    /// refused at once instead of waiting for an answer.
+    pub unattended: bool,
 }
 
 impl SavedSession {
@@ -85,7 +88,7 @@ impl SavedSession {
             label: objective.chars().take(60).collect(),
             objective: objective.into(), created_at: Utc::now(),
         }).await?;
-        Ok(Self { id, store, messages: Vec::new(), root })
+        Ok(Self { id, store, messages: Vec::new(), root, unattended: false })
     }
 
     pub async fn resume(root: PathBuf, id: Uuid) -> Result<Self> {
@@ -98,7 +101,7 @@ impl SavedSession {
             .unwrap_or_default();
         close_pending_tools(&mut messages);
         store.reopen(id).await?;
-        Ok(Self { id, store, messages, root })
+        Ok(Self { id, store, messages, root, unattended: false })
     }
 
     pub async fn run(
@@ -134,7 +137,7 @@ impl SavedSession {
         let hooks = Arc::new(crate::gates::HookRunner { commands: commands.clone(), store: store.clone(), session: self.id, events: events.clone(), noticed: Default::default() });
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = crate::gates::ProjectGate { commands, store: store.clone(), session: self.id, events: events.clone(), changed: changed.clone() };
-        let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone(), hooks: hooks.clone(), changed };
+        let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone(), hooks: hooks.clone(), changed, unattended: self.unattended };
         let setup = async {
             // Order: the configured prompt, the project's instruction files, then saved facts.
             let mut with_instructions = config.clone();
@@ -386,6 +389,7 @@ struct SavedRouter {
     hooks: Arc<crate::gates::HookRunner>,
     /// Set once a tool that can change something has succeeded.
     changed: Arc<std::sync::atomic::AtomicBool>,
+    unattended: bool,
 }
 
 struct CancelApproval { store:crate::approval::ApprovalStore,id:Uuid }
@@ -440,6 +444,12 @@ impl ToolRouter for SavedRouter {
             self.store.append_event(self.session, SessionEvent::Custom {key:"autonomy_allowed".into(),payload:json!({"tool":call.tool,"autonomy":autonomy,"action":crate::approval::display_value(call.args.clone())})}).await?;
             policy.check(&call.tool,descriptor.read_only)?;
             self.inner.approve_once(&call).await?;
+        } else if self.unattended && (review_every_action || inner_approval) {
+            // Nobody can answer a prompt. The model is told, so it can finish
+            // without this action or say that it is needed.
+            self.store.append_event(self.session, SessionEvent::Custom {key:"unattended_denied".into(),payload:json!({"tool":call.tool,"action":crate::approval::display_value(call.args.clone())})}).await?;
+            let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"not_allowed","tool":call.tool})}).await;
+            anyhow::bail!("not permitted: this is an unattended run and its policy has no allow rule for this {} action. Do not try it again; finish without it, or say that it is needed", call.tool);
         } else if review_every_action || inner_approval {
             let approvals=ApprovalStore::new(self.root.clone());
             let pending=approvals.request(self.session,call.clone(),std::time::Duration::from_secs(300))?;
@@ -992,6 +1002,78 @@ mod tests {
         assert_eq!(hooks.iter().filter(|hook| hook["notice"].is_string()).count(), 2, "one notice per request while untrusted");
         assert_eq!(*prompts.lock().unwrap(), 0);
         assert!(crate::gates::describe("hook", &hooks.iter().find(|hook| hook["passed"] == false).unwrap().clone()).unwrap().contains("failed with exit code 3"));
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_never_asks_and_follows_the_policy_named_for_it() {
+        use crate::policy_file::{self, POLICY_FILE};
+        let project = root().canonicalize().unwrap();
+        for folder in ["src", "notes", "migrations"] { std::fs::create_dir(project.join(folder)).unwrap(); }
+        // The project's own file would allow everything; it is not the one named for this run.
+        std::fs::write(project.join(POLICY_FILE), r#"{"version":1,"rules":[{"effect":"allow","tool":"write_file"}]}"#).unwrap();
+        let declared = root().join("ci-policy.json");
+        std::fs::write(&declared, r#"{"version":1,
+            "rules":[{"effect":"deny","tool":"write_file","path":"migrations/**","reason":"schema changes are made by hand"},
+                     {"effect":"allow","tool":"write_file","path":"src/**"}],
+            "gates":[{"name":"has-main","command":"test -s src/main.rs"}]}"#).unwrap();
+        let mut saved = SavedSession::create(project.clone(), "unattended").await.unwrap();
+        saved.unattended = true;
+        let tools: Arc<dyn ToolRouter> = Arc::new(chimera_tools::DefaultToolRouter::new(Some(project.clone())));
+        let (events, mut receive) = event_channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let prompts = Arc::new(Mutex::new(0));
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let (seen_prompts, seen_notices) = (prompts.clone(), notices.clone());
+        tokio::spawn(async move {
+            while let Some(event) = receive.recv().await {
+                match event {
+                    RunEvent::Approval { answer, .. } => { *seen_prompts.lock().unwrap() += 1; let _ = answer.send(true); }
+                    RunEvent::Update { kind, value } if kind == "policy" => seen_notices.lock().unwrap().push(policy_file::describe_decision(&value)),
+                    _ => {}
+                }
+            }
+        });
+        macro_rules! ask { ($provider:expr) => {
+            saved.run($provider, tools.clone(), "test", "set the project up", &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap()
+        }; }
+
+        // 1. Unattended with no policy named and nothing trusted: the write is refused
+        //    at once, without a prompt, and the model is told so it can carry on.
+        let provider = Scripted::new(vec![writes("a", "src/early.rs", "x"), says("I could not write the file.")]);
+        let result = ask!(&provider);
+        assert!(matches!(result.done_reason, agent::DoneReason::FinalAnswer));
+        assert!(!project.join("src/early.rs").exists());
+        let told = provider.requests.lock().unwrap()[1].last().unwrap().content.clone().unwrap();
+        assert!(told.contains("not permitted: this is an unattended run"), "{told}");
+
+        // 2. With a policy named for the run, its rules are in force without a trust step:
+        //    the allowed write happens, the others are refused, and its check must pass.
+        assert!(policy_file::declare(&project, &declared).unwrap().trusted);
+        let provider = Scripted::new(vec![
+            writes("b", "notes/todo.md", "not covered by any rule"),
+            writes("c", "migrations/001.sql", "denied by rule"),
+            writes("d", "src/lib.rs", "pub fn f() {}"),
+            says("done"),
+            writes("e", "src/main.rs", "fn main() {}"),
+            says("done, with a main"),
+        ]);
+        let result = ask!(&provider);
+        assert!(matches!(result.done_reason, agent::DoneReason::FinalAnswer), "{:?}", result.error);
+        assert_eq!(result.final_answer.as_deref(), Some("done, with a main"));
+        assert!(!project.join("notes/todo.md").exists() && !project.join("migrations/001.sql").exists());
+        assert!(project.join("src/lib.rs").exists() && project.join("src/main.rs").exists());
+        let requests = provider.requests.lock().unwrap().clone();
+        assert!(requests[4].last().unwrap().content.clone().unwrap().contains("has-main"));
+
+        // Nobody was asked anything, and both the screen and the record say what was refused.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*prompts.lock().unwrap(), 0);
+        let notices = notices.lock().unwrap().clone();
+        assert_eq!(notices.iter().filter(|line| line.starts_with("Not permitted in this unattended run: write_file")).count(), 2, "{notices:?}");
+        assert!(notices.iter().any(|line| line.starts_with("Denied by rule 1")) && notices.iter().any(|line| line.starts_with("Allowed by rule 2")));
+        let state = saved.store.load(saved.id).await.unwrap();
+        assert_eq!(custom_events(&state, "unattended_denied").len(), 2);
+        assert_eq!(custom_events(&state, "gate").iter().map(|gate| gate["passed"].to_string()).collect::<Vec<_>>(), ["false", "true"]);
     }
 
     #[tokio::test]

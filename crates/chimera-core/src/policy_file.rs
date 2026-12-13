@@ -184,9 +184,37 @@ fn trust_records(root: &Path) -> ProjectRecords {
     ProjectRecords::new(root.to_path_buf(), "policy")
 }
 
+/// Policies an operator named on the command line, by project folder. They
+/// stand for the rest of this process, so nothing the run does can change them.
+static DECLARED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, LoadedPolicy>>> = std::sync::LazyLock::new(Default::default);
+
+fn project_key(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Use the policy in `file` for this project until the process ends, in place
+/// of the project's own policy file, and treat it as trusted. This is for
+/// unattended runs: whoever starts the run names the file on the command
+/// line, and that is the review. It is read once, here.
+pub fn declare(root: &Path, file: &Path) -> Result<LoadedPolicy> {
+    let shown = file.display();
+    let metadata = std::fs::metadata(file).with_context(|| format!("the policy file {shown} could not be read"))?;
+    anyhow::ensure!(metadata.is_file(), "the policy file {shown} is not a regular file");
+    anyhow::ensure!(metadata.len() <= POLICY_BYTES, "the policy file {shown} is larger than {POLICY_BYTES} bytes");
+    let text = std::fs::read_to_string(file).with_context(|| format!("the policy file {shown} could not be read as text"))?;
+    // Messages elsewhere call the rules by the usual file name; say which file this is.
+    let file = parse(&text).with_context(|| format!("the policy file {shown} named for this run could not be used"))?;
+    let loaded = LoadedPolicy { file, text, trusted: true };
+    DECLARED.lock().unwrap().insert(project_key(root), loaded.clone());
+    Ok(loaded)
+}
+
 /// Read and check the policy file. `Ok(None)` means the project has none.
 /// An unusable file is an error so that a broken rule list is never ignored.
 pub fn load(root: &Path) -> Result<Option<LoadedPolicy>> {
+    if let Some(declared) = DECLARED.lock().unwrap().get(&project_key(root)) {
+        return Ok(Some(declared.clone()));
+    }
     let path = root.join(POLICY_FILE);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -436,6 +464,8 @@ pub fn describe_decision(value: &serde_json::Value) -> String {
     let rule = value["rule"].as_u64().unwrap_or(0);
     if value["decision"] == "allowed" {
         format!("Allowed by rule {rule} in {POLICY_FILE}: {tool}. No prompt was needed.")
+    } else if value["decision"] == "not_allowed" {
+        format!("Not permitted in this unattended run: {tool}. No allow rule covers it, and nobody is here to ask.")
     } else {
         format!(
             "Denied by rule {rule} in {POLICY_FILE}: {tool}. {}",

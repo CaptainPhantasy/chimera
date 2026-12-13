@@ -64,7 +64,7 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | 17 | Custom slash commands | Determinism | P1 | Partly done |
 | 18 | Helper agents from chat | Feature (caution) | P3 | Open |
 | 19 | Editor integration | Feature | P3 | Open |
-| 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Open |
+| 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Done |
 | 21 | Single policy-as-code file | Determinism | P0 | Done |
 | 22 | Verification gates on completion | Determinism | P0 | Done |
 | 23 | Run manifest and reproducible replay | Determinism | P0 | Open |
@@ -181,7 +181,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Needed (later):** A small editor bridge for the current selection and diff review.
 
 ### 20. Unattended / CI runs with declared permissions
-- **CHIMERA:** With `--format json`, any action that needs approval is denied, unless `CHIMERA_WAIT_APPROVAL=1` is set and someone approves it from an authenticated terminal in the same project; otherwise the run denies the action (`crates/chimera-cli/src/main.rs`, `docs/USER_MANUAL.md`, Approvals).
+- **Update, 13 December 2026:** done. `chimera run --unattended --policy FILE` never asks, uses that file's rules, checks and hooks for the run, and exits 0 done, 2 unfinished, 1 error. `examples/github-actions` has a workflow and policy; it has not yet been run on GitHub's runners.
+- **CHIMERA (before):** With `--format json`, any action that needs approval is denied, unless `CHIMERA_WAIT_APPROVAL=1` is set and someone approves it from an authenticated terminal in the same project; otherwise the run denies the action (`crates/chimera-cli/src/main.rs`, `docs/USER_MANUAL.md`, Approvals).
 - **Competitors:** Claude Code has `claude -p` with `--output-format stream-json`, `--allowedTools` and a GitHub Action. Codex has `codex exec` and GitHub review.
 - **Needed:** `chimera run --policy ci.toml --format json` with clear exit codes, plus a CI example.
 

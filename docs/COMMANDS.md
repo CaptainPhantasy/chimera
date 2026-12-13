@@ -19,6 +19,7 @@ For CHIMERA 0.1.0-beta. Run terminal commands from your project folder. `chimera
 | `chimera tui "request"` | Open chat with a starting request. |
 | `chimera run "request"` | Run a request in the ordinary terminal. |
 | `chimera run -i "request"` | Run a request in chat; `-i` means `--interactive`. |
+| `chimera run --unattended --policy FILE "request"` | Run with nobody watching: never ask, use FILE's rules, checks and hooks for this run. Exit 0 done, 2 unfinished, 1 error. See [unattended runs](USER_MANUAL.md#unattended-runs). |
 | `chimera plan "request"` | Read and plan; reject file changes and shell commands. |
 
 ## Inside chat

@@ -22,6 +22,39 @@ const MAX_CONVERSATION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MODEL_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_RESULT_BYTES: usize = 1024 * 1024;
 const MAX_MODEL_TOOL_CALLS: usize = 128;
+/// This many failed tool calls in a row end the request.
+const MAX_CONSECUTIVE_TOOL_FAILURES: usize = 5;
+/// The model gets this many chances to make the project's completion checks pass.
+pub const MAX_GATE_ATTEMPTS: usize = 3;
+
+/// A tool error that ends the request instead of being handed back to the
+/// model: the person said no, so the model must not try another way round.
+#[derive(Debug)]
+pub struct StopRequest(pub String);
+impl std::fmt::Display for StopRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StopRequest {}
+
+/// What the project's completion checks said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// The request may report that it is done.
+    Passed,
+    /// A check failed. The text is shown to the model so it can fix the cause.
+    Failed { feedback: String },
+}
+
+/// Checks the harness runs when the model says the work is done. The model
+/// cannot skip them: its answer is not final until they pass.
+#[async_trait::async_trait]
+pub trait CompletionGate: Send + Sync {
+    /// `attempt` starts at 1. An error means the checks could not be run at
+    /// all; the request then ends unfinished without another attempt.
+    async fn check(&self, attempt: usize) -> anyhow::Result<GateOutcome>;
+}
 
 /// Count encoded bytes without allocating a second copy of oversized data.
 fn check_encoded_size<T: Serialize + ?Sized>(value: &T, limit: usize) -> anyhow::Result<()> {
@@ -71,6 +104,9 @@ pub struct AgentConfig {
     pub context_window: Option<u64>,
     /// How the harness keeps a long conversation within the limit.
     pub compaction: CompactionMode,
+    /// End the request at the first failed tool call. When false (the
+    /// default) the model is shown the failure and may correct it.
+    pub stop_on_tool_failure: bool,
 }
 
 impl Default for AgentConfig {
@@ -83,6 +119,7 @@ impl Default for AgentConfig {
             project_instructions: true,
             context_window: None,
             compaction: CompactionMode::default(),
+            stop_on_tool_failure: false,
         }
     }
 }
@@ -130,6 +167,9 @@ pub enum DoneReason {
     MaxIterations,
     /// Encountered an unrecoverable error.
     Error,
+    /// The model said it was done, but the project's completion checks did
+    /// not pass. The work is saved and unfinished.
+    GateFailed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,7 +255,7 @@ pub async fn run_agent_loop<F>(
 where
     F: FnMut(String, serde_json::Value) + Send,
 {
-    run_agent_loop_with_history(provider, tools, model, objective, AgentLoopContext { creature_id, config, available_tools }, &[], stream_callback).await
+    run_agent_loop_with_history(provider, tools, model, objective, AgentLoopContext { creature_id, config, available_tools, gate: None }, &[], stream_callback).await
 }
 
 /// Per-run identity, limits, and available tool definitions.
@@ -223,6 +263,8 @@ pub struct AgentLoopContext<'a> {
     pub creature_id: CreatureId,
     pub config: &'a AgentConfig,
     pub available_tools: &'a [ToolDefinition],
+    /// The project's completion checks, when it has any.
+    pub gate: Option<&'a dyn CompletionGate>,
 }
 
 /// Resume a conversation and append `objective` exactly once. The current system
@@ -240,7 +282,7 @@ pub async fn run_agent_loop_with_history<F>(
 where
     F: FnMut(String, serde_json::Value) + Send,
 {
-    let AgentLoopContext { creature_id, config, available_tools } = context;
+    let AgentLoopContext { creature_id, config, available_tools, gate } = context;
     anyhow::ensure!(!objective.trim().is_empty(), "objective must not be empty");
     anyhow::ensure!(config.max_iterations <= 1000, "max_iterations must be at most 1000");
     anyhow::ensure!(config.max_tokens != Some(0), "max_tokens must be positive when specified");
@@ -273,6 +315,8 @@ where
     }
     stream_callback("context".into(), limits.describe());
     let mut overflow_retried = false;
+    let mut consecutive_failures = 0usize;
+    let mut gate_attempts = 0usize;
     let mut steps = Vec::new();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -436,9 +480,37 @@ where
         stream_callback("messages".into(), serde_json::to_value(&messages)?);
         stream_callback("text_done".into(), serde_json::Value::Null);
         if response.tool_calls.is_empty() {
+            // The model says it is done. That is not final until the project's checks pass.
+            if let Some(gate) = gate {
+                gate_attempts += 1;
+                match gate.check(gate_attempts).await {
+                    Ok(GateOutcome::Passed) => {}
+                    Ok(GateOutcome::Failed { feedback }) => {
+                        if gate_attempts >= MAX_GATE_ATTEMPTS {
+                            final_answer = response.content;
+                            error = Some(format!("the completion checks still fail after {gate_attempts} attempts, so this request is unfinished.\n{feedback}"));
+                            break DoneReason::GateFailed;
+                        }
+                        let note = format!("[CHIMERA completion check] The work is not finished: a required check failed.\n{feedback}\nFix the cause, then finish again. Do not weaken, skip or delete the check.");
+                        if !append_bounded_message(&mut messages, Message::user(note)) {
+                            final_answer = response.content;
+                            error = Some(format!("a completion check failed and its output did not fit in the conversation, so this request is unfinished.\n{feedback}"));
+                            break DoneReason::GateFailed;
+                        }
+                        stream_callback("messages".into(), serde_json::to_value(&messages)?);
+                        continue 'run;
+                    }
+                    Err(problem) => {
+                        final_answer = response.content;
+                        error = Some(format!("the completion checks could not be run, so this request is unfinished: {problem:#}"));
+                        break DoneReason::GateFailed;
+                    }
+                }
+            }
             final_answer = response.content;
             break DoneReason::FinalAnswer;
         }
+        let mut failed_in_batch: Option<String> = None;
         for (call, recorded_call) in response.tool_calls.iter().zip(recorded.iter()) {
             if messages.len() >= 4096 {
                 error = Some("conversation reached its 4096-message limit; remaining tool calls were not executed".into());
@@ -447,15 +519,28 @@ where
             // validate_response has already checked every call before any side effects.
             let args: serde_json::Value = serde_json::from_str(&call.function.arguments)?;
             stream_callback("tool_call".into(), serde_json::json!({"id": call.id, "name": call.function.name, "arguments": args}));
-            info!(tool = %call.function.name, "executing tool");
             let started = std::time::Instant::now();
-            let request = RouterToolCall { tool: call.function.name.clone(), args, world: None, requested_by: creature_id };
-            let mut result = match tools.call(request).await {
-                Ok(result) => result,
-                Err(problem) => chimera_tools::ToolResult { ok: false,
-                    output: serde_json::json!({"error": problem.to_string()}), evidence: vec![] },
+            let mut stop_request = false;
+            let mut result = if let Some(earlier) = &failed_in_batch {
+                // The model planned this call expecting the earlier one to work. Every
+                // call still gets an answer, but nothing more runs until the model has seen the failure.
+                chimera_tools::ToolResult { ok: false, evidence: vec![],
+                    output: serde_json::json!({"error": format!("not run: the earlier {earlier} call in the same response failed. Look at that result first, then ask again if this is still needed.")}) }
+            } else {
+                info!(tool = %call.function.name, "executing tool");
+                let request = RouterToolCall { tool: call.function.name.clone(), args, world: None, requested_by: creature_id };
+                match tools.call(request).await {
+                    Ok(result) => result,
+                    Err(problem) => {
+                        stop_request = problem.downcast_ref::<StopRequest>().is_some();
+                        chimera_tools::ToolResult { ok: false,
+                            output: serde_json::json!({"error": problem.to_string()}), evidence: vec![] }
+                    }
+                }
             };
             if check_encoded_size(&result.output, MAX_TOOL_RESULT_BYTES).is_err() {
+                // The harness could not keep what the tool returned, so nothing after it can be trusted to build on it.
+                stop_request = true;
                 result = chimera_tools::ToolResult { ok:false, output:serde_json::json!({"error":"tool output exceeds the 1 MiB result limit; its action may have occurred; inspect saved state before any retry"}), evidence:vec![] };
             }
             let mut text = serde_json::to_string(&result.output)?;
@@ -471,6 +556,7 @@ where
                 appended = append_bounded_message(&mut messages, Message::tool_result(&call.id, &text));
             }
             if !appended {
+                stop_request = true;
                 result = chimera_tools::ToolResult { ok:false, output:serde_json::json!({"error":"tool result exceeds the remaining conversation limit; its action may have occurred; inspect current state before any retry"}), evidence:vec![] };
                 append_bounded_message(&mut messages, Message::tool_result(&call.id, serde_json::to_string(&result.output)?));
             }
@@ -480,10 +566,24 @@ where
                 "ok": result.ok, "duration_ms": started.elapsed().as_millis() as u64,
             }));
             stream_callback("messages".into(), serde_json::to_value(&messages)?);
-            if !result.ok {
+            if result.ok {
+                consecutive_failures = 0;
+                continue;
+            }
+            if failed_in_batch.is_some() {
+                continue;
+            }
+            consecutive_failures += 1;
+            if config.stop_on_tool_failure || stop_request {
                 error = Some(format!("tool {} failed: {}", call.function.name, result.output));
                 break 'run DoneReason::Error;
             }
+            if consecutive_failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+                error = Some(format!("{consecutive_failures} tool calls in a row failed, so the request was stopped. The last was {}: {}", call.function.name, result.output));
+                break 'run DoneReason::Error;
+            }
+            // The failure is in the conversation; the model sees it on the next request.
+            failed_in_batch = Some(call.function.name.clone());
         }
     };
     steps.push(AgentStep::Done { reason: done_reason.clone(), iterations: iteration });
@@ -907,7 +1007,7 @@ mod tests {
         let router = FakeRouter { calls: tokio::sync::Mutex::new(vec![]) };
         let history = vec![Message::system("old system"), Message::user("old question"), Message::assistant("old answer")];
         let mut snapshots = Vec::new();
-        let result = run_agent_loop_with_history(&provider, &router, "test", "new question", AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[] }, &history, &mut |kind, value| {
+        let result = run_agent_loop_with_history(&provider, &router, "test", "new question", AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[], gate: None }, &history, &mut |kind, value| {
                 if kind == "messages" { snapshots.push(value); }
             }).await.unwrap();
         assert_eq!(result.messages.len(), 5);
@@ -948,30 +1048,146 @@ mod tests {
     }
 
 
-    #[tokio::test]
-    async fn failed_tool_is_saved_and_stops_before_a_false_success_answer() {
-        struct DeniedRouter;
-        #[async_trait]
-        impl ToolRouter for DeniedRouter {
-            async fn call(&self, _: RouterToolCall) -> anyhow::Result<ToolResult> {
-                Ok(ToolResult { ok: false, output: serde_json::json!({"error":"permission denied"}), evidence: vec![] })
-            }
-            async fn list(&self) -> anyhow::Result<Vec<ToolDescriptor>> { Ok(vec![]) }
-            async fn healthcheck(&self, _: &str) -> anyhow::Result<bool> { Ok(false) }
+    /// Fails the first `failures` calls the way a refused write does, then succeeds.
+    struct FailsFirst { failures: usize, calls: tokio::sync::Mutex<usize> }
+    #[async_trait]
+    impl ToolRouter for FailsFirst {
+        async fn call(&self, _: RouterToolCall) -> anyhow::Result<ToolResult> {
+            let mut calls = self.calls.lock().await;
+            *calls += 1;
+            Ok(if *calls <= self.failures {
+                ToolResult { ok: false, output: serde_json::json!({"error":"permission denied"}), evidence: vec![] }
+            } else {
+                ToolResult { ok: true, output: serde_json::json!({"written": true}), evidence: vec![] }
+            })
         }
-        let call = ToolCall { id: "one".into(), kind: "function".into(), function: chimera_llm::FunctionCall {
-            name: "write_file".into(), arguments: "{}".into(),
-        }};
+        async fn list(&self) -> anyhow::Result<Vec<ToolDescriptor>> { Ok(vec![]) }
+        async fn healthcheck(&self, _: &str) -> anyhow::Result<bool> { Ok(true) }
+    }
+
+    fn tool_call(id: &str) -> ToolCall {
+        ToolCall { id: id.into(), kind: "function".into(), function: chimera_llm::FunctionCall { name: "write_file".into(), arguments: "{}".into() } }
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_is_shown_to_the_model_which_may_correct_it() {
+        // The first write fails; the model sees why, writes again, then answers.
+        let router = FailsFirst { failures: 1, calls: tokio::sync::Mutex::new(0) };
         let provider = ScriptedProvider::new(vec![
             CompletionResponse { content: Some("done".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None },
-            CompletionResponse { content: None, tool_calls: vec![call], finish_reason: Some("tool_calls".into()), usage: None },
+            CompletionResponse { content: None, tool_calls: vec![tool_call("two")], finish_reason: Some("tool_calls".into()), usage: None },
+            CompletionResponse { content: None, tool_calls: vec![tool_call("one"), tool_call("same-batch")], finish_reason: Some("tool_calls".into()), usage: None },
         ]);
-        let result = run_agent_loop(&provider, &DeniedRouter, "test", "run", Uuid::new_v4(), &AgentConfig::default(), &[], &mut |_, _| {}).await.unwrap();
+        let result = run_agent_loop(&provider, &router, "test", "run", Uuid::new_v4(), &AgentConfig::default(), &[], &mut |_, _| {}).await.unwrap();
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer));
+        assert_eq!(result.final_answer.as_deref(), Some("done"));
+        assert!(result.error.is_none());
+        // The call planned alongside the failed one was answered but not run.
+        assert_eq!(*router.calls.lock().await, 2);
+        let results: Vec<_> = result.messages.iter().filter(|message| message.role == chimera_llm::Role::Tool).map(|message| message.content.clone().unwrap_or_default()).collect();
+        assert_eq!(results.len(), 3);
+        assert!(results[0].contains("permission denied"));
+        assert!(results[1].contains("not run: the earlier write_file call"));
+        assert!(results[2].contains("written"));
+    }
+
+    #[tokio::test]
+    async fn repeated_tool_failures_and_the_strict_setting_still_end_the_request() {
+        // Five failures in a row end the request rather than looping until the work limit.
+        let router = FailsFirst { failures: usize::MAX, calls: tokio::sync::Mutex::new(0) };
+        let provider = ScriptedProvider::new((0..8).map(|n| CompletionResponse { content: None, tool_calls: vec![tool_call(&n.to_string())], finish_reason: Some("tool_calls".into()), usage: None }).collect());
+        let result = run_agent_loop(&provider, &router, "test", "run", Uuid::new_v4(), &AgentConfig::default(), &[], &mut |_, _| {}).await.unwrap();
+        assert!(matches!(result.done_reason, DoneReason::Error));
+        assert!(result.error.as_deref().unwrap().contains("5 tool calls in a row failed"));
+        assert_eq!(*router.calls.lock().await, MAX_CONSECUTIVE_TOOL_FAILURES);
+
+        // With stop_on_tool_failure the first failure ends it, before another model request.
+        let router = FailsFirst { failures: 1, calls: tokio::sync::Mutex::new(0) };
+        let provider = ScriptedProvider::new(vec![
+            CompletionResponse { content: Some("done".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None },
+            CompletionResponse { content: None, tool_calls: vec![tool_call("one")], finish_reason: Some("tool_calls".into()), usage: None },
+        ]);
+        let strict = AgentConfig { stop_on_tool_failure: true, ..Default::default() };
+        let result = run_agent_loop(&provider, &router, "test", "run", Uuid::new_v4(), &strict, &[], &mut |_, _| {}).await.unwrap();
         assert!(matches!(result.done_reason, DoneReason::Error));
         assert!(result.error.as_deref().unwrap().contains("permission denied"));
         assert_eq!(result.messages.last().unwrap().role, chimera_llm::Role::Tool);
         assert_eq!(provider.responses.lock().await.len(), 1);
         assert_eq!(result.iterations, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_by_the_person_ends_the_request_without_asking_the_model_again() {
+        struct Refused;
+        #[async_trait]
+        impl ToolRouter for Refused {
+            async fn call(&self, _: RouterToolCall) -> anyhow::Result<ToolResult> { Err(StopRequest("action denied or approval expired: write_file".into()).into()) }
+            async fn list(&self) -> anyhow::Result<Vec<ToolDescriptor>> { Ok(vec![]) }
+            async fn healthcheck(&self, _: &str) -> anyhow::Result<bool> { Ok(true) }
+        }
+        let provider = ScriptedProvider::new(vec![
+            CompletionResponse { content: Some("done".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None },
+            CompletionResponse { content: None, tool_calls: vec![tool_call("one")], finish_reason: Some("tool_calls".into()), usage: None },
+        ]);
+        let result = run_agent_loop(&provider, &Refused, "test", "run", Uuid::new_v4(), &AgentConfig::default(), &[], &mut |_, _| {}).await.unwrap();
+        assert!(matches!(result.done_reason, DoneReason::Error));
+        assert!(result.error.as_deref().unwrap().contains("action denied"));
+        assert_eq!(provider.responses.lock().await.len(), 1);
+    }
+
+    /// A check that fails a set number of times, then passes.
+    struct ScriptedGate { failures: usize, asked: tokio::sync::Mutex<usize>, broken: bool }
+    #[async_trait]
+    impl CompletionGate for ScriptedGate {
+        async fn check(&self, attempt: usize) -> anyhow::Result<GateOutcome> {
+            let mut asked = self.asked.lock().await;
+            *asked += 1;
+            assert_eq!(attempt, *asked);
+            anyhow::ensure!(!self.broken, "the check command is missing");
+            Ok(if *asked <= self.failures { GateOutcome::Failed { feedback: format!("test_adds failed on attempt {attempt}") } } else { GateOutcome::Passed })
+        }
+    }
+
+    async fn run_gated(gate: &ScriptedGate, answers: usize) -> (AgentRunResult, usize) {
+        let provider = ScriptedProvider::new((0..answers).map(|n| CompletionResponse { content: Some(format!("done {}", answers - n)), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None }).collect());
+        let router = FakeRouter { calls: tokio::sync::Mutex::new(vec![]) };
+        let result = run_agent_loop_with_history(&provider, &router, "test", "fix it", AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[], gate: Some(gate) }, &[], &mut |_, _| {}).await.unwrap();
+        let left = provider.responses.lock().await.len();
+        (result, answers - left)
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_not_final_until_the_completion_checks_pass() {
+        // The first "done" is refused with the check's output; the second is accepted.
+        let gate = ScriptedGate { failures: 1, asked: tokio::sync::Mutex::new(0), broken: false };
+        let (result, requests) = run_gated(&gate, 4).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer));
+        assert_eq!(requests, 2);
+        assert_eq!(result.final_answer.as_deref(), Some("done 2"));
+        let note = result.messages.iter().find(|message| message.content.as_deref().is_some_and(|text| text.contains("[CHIMERA completion check]"))).unwrap();
+        let text = note.content.as_deref().unwrap();
+        assert_eq!(note.role, chimera_llm::Role::User);
+        assert!(text.contains("test_adds failed on attempt 1"));
+        assert!(text.contains("Do not weaken, skip or delete the check"));
+    }
+
+    #[tokio::test]
+    async fn checks_that_keep_failing_or_cannot_run_leave_the_request_unfinished() {
+        let gate = ScriptedGate { failures: usize::MAX, asked: tokio::sync::Mutex::new(0), broken: false };
+        let (result, requests) = run_gated(&gate, 6).await;
+        assert!(matches!(result.done_reason, DoneReason::GateFailed));
+        assert_eq!(requests, MAX_GATE_ATTEMPTS);
+        assert_eq!(*gate.asked.lock().await, MAX_GATE_ATTEMPTS);
+        let error = result.error.unwrap();
+        assert!(error.contains("still fail after 3 attempts") && error.contains("test_adds failed on attempt 3"), "{error}");
+        // The model's claim is kept as text, but the request did not succeed.
+        assert_eq!(result.final_answer.as_deref(), Some("done 3"));
+
+        let gate = ScriptedGate { failures: 0, asked: tokio::sync::Mutex::new(0), broken: true };
+        let (result, requests) = run_gated(&gate, 3).await;
+        assert!(matches!(result.done_reason, DoneReason::GateFailed));
+        assert_eq!(requests, 1);
+        assert!(result.error.unwrap().contains("could not be run, so this request is unfinished: the check command is missing"));
     }
 
     #[tokio::test]
@@ -1036,7 +1252,7 @@ mod tests {
             assert!(run_agent_loop(&provider,&router,"test","read",Uuid::new_v4(),&config,&[],&mut|_,_|{}).await.is_err());
         }
         let history=vec![Message::assistant("x".repeat(MAX_CONVERSATION_BYTES))];
-        assert!(run_agent_loop_with_history(&provider,&router,"test","read",AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[] },&history,&mut|_,_|{}).await.is_err());
+        assert!(run_agent_loop_with_history(&provider,&router,"test","read",AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[], gate: None },&history,&mut|_,_|{}).await.is_err());
         assert_eq!(provider.responses.lock().await.len(),1);
     }
 
@@ -1053,7 +1269,7 @@ mod tests {
         let provider=ScriptedProvider::new(vec![CompletionResponse{content:None,tool_calls:calls,finish_reason:Some("tool_calls".into()),usage:None}]);
         let tools=Results(tokio::sync::Mutex::new(0));
         let history=vec![Message::assistant("x".repeat(MAX_CONVERSATION_BYTES-40_000))];
-        let result=run_agent_loop_with_history(&provider,&tools,"test","read",AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[] },&history,&mut|_,_|{}).await.unwrap();
+        let result=run_agent_loop_with_history(&provider,&tools,"test","read",AgentLoopContext { creature_id: Uuid::new_v4(), config: &AgentConfig::default(), available_tools: &[], gate: None },&history,&mut|_,_|{}).await.unwrap();
         assert!(matches!(result.done_reason,DoneReason::Error));assert!(result.error.unwrap().contains("remaining conversation limit"));
         assert_eq!(*tools.0.lock().await,1);assert!(serde_json::to_vec(&result.messages).unwrap().len()<=MAX_CONVERSATION_BYTES);
     }

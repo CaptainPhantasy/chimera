@@ -60,13 +60,13 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 | 13 | Web fetch and search tools | Feature (caution) | P2 | Open |
 | 14 | Automatic checkpoints and rewind | Determinism | P0 | Mostly done |
 | 15 | MCP in chat and over HTTP | Feature | P1 | Partly done |
-| 16 | Lifecycle hooks | Determinism | P0 | Open |
+| 16 | Lifecycle hooks | Determinism | P0 | Done |
 | 17 | Custom slash commands | Determinism | P1 | Partly done |
 | 18 | Helper agents from chat | Feature (caution) | P3 | Open |
 | 19 | Editor integration | Feature | P3 | Open |
 | 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Open |
 | 21 | Single policy-as-code file | Determinism | P0 | Done |
-| 22 | Verification gates on completion | Determinism | P0 | Open |
+| 22 | Verification gates on completion | Determinism | P0 | Done |
 | 23 | Run manifest and reproducible replay | Determinism | P0 | Open |
 | 24 | Documentation claims match the build | Credibility | P0 | Done |
 | 25 | Public reproducibility and benchmark results | Credibility | P2 | Open |
@@ -160,7 +160,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Still needed:** The streamable-HTTP transport. Keep per-call approval.
 
 ### 16. Lifecycle hooks
-- **CHIMERA:** No user hooks around tool calls or at the end of a run.
+- **Update, 13 December 2026:** done. `chimera-policy.json` can list `before_tool`, `after_tool`, `run_start` and `run_end` hooks (`crates/chimera-core/src/gates.rs`). A `before_tool` hook can block a call and can never allow one; deny rules are applied first. Hooks run in the sandbox, only from a file the person has trusted, and each run is recorded. There is no notification hook separate from `run_end`.
+- **CHIMERA (before):** No user hooks around tool calls or at the end of a run.
 - **Competitors:** Claude Code has PreToolUse, PostToolUse, Stop, Notification and SessionStart hooks that can block an action or run commands. Codex has a `notify` hook.
 - **Needed:** Pre- and post-tool hooks plus run-start and run-end hooks, with block or allow results. Hooks must not be able to approve actions the policy would otherwise deny.
 
@@ -194,7 +195,9 @@ These turn the existing supervision features into guarantees the harness enforce
 Replace `policy`, `autonomy`, `leash` and `--profile` with one versioned file (for example `.chimera/policy.toml`) holding modes plus allow/deny rules. The harness evaluates it the same way every time and records its hash with each run. Items 7 and 8 depend on this.
 
 ### 22. Verification gates on completion
-A run can't report success until its named `eval` checks pass (`chimera eval` already exists). A failed gate leaves the run unfinished, with the failing output attached.
+**Update, 13 December 2026:** done. `gates` in `chimera-policy.json` name commands or saved `eval` checks. When the model says it is finished, the harness runs them through the evaluator; a failure is shown to the model for up to three tries, and after that the run ends `unfinished` with the failing output (`crates/chimera-core/src/gates.rs`, `crates/chimera-core/src/agent.rs`). A request that changed nothing is not checked.
+
+Original entry: a run can't report success until its named `eval` checks pass (`chimera eval` already exists). A failed gate leaves the run unfinished, with the failing output attached.
 
 ### 23. Run manifest and reproducible replay
 Each run writes a manifest: model, sampling settings, system-prompt and instruction-file hashes, policy hash, tool versions, and every tool call with its result. `replay` can then re-execute it and report where results differ, instead of only displaying the saved conversation.

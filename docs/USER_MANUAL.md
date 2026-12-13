@@ -138,6 +138,7 @@ CHIMERA reads its defaults, overlays the selected file, then overlays `CHIMERA_*
 | `CHIMERA_MAX_ITERATIONS` | Work step limit. |
 | `CHIMERA_CONTEXT_WINDOW` | Context size in tokens for the model in use. |
 | `CHIMERA_COMPACTION` | `auto`, `trim` or `off`. |
+| `CHIMERA_STOP_ON_TOOL_FAILURE` | `true` ends a request at the first failed tool call. |
 
 To choose a separate file for one launch:
 
@@ -298,7 +299,7 @@ Each rule names a `tool` and may add a `path` or a `command`. `reason` is shown 
 How rules are applied:
 
 - **Deny wins.** A deny rule applies as soon as the file exists, and nothing overrides it.
-- **Allow rules need your trust.** They do nothing until you review them and trust that exact version of the file: run `chimera policy trust` in a terminal, or choose the policy file row in `/permissions`. Any later change to the file, even one character, withdraws the trust until you review it again. A cloned or pulled project therefore cannot grant itself anything.
+- **Allow rules need your trust.** They do nothing until you review them and trust that exact version of the file: run `chimera policy trust` in a terminal, or choose the policy file row in `/permissions`. The same trust covers [completion checks](#completion-checks) and [hooks](#hooks), and the review lists every command CHIMERA would run. Any later change to the file, even one character, withdraws the trust until you review it again. A cloned or pulled project therefore cannot grant itself anything.
 - **Everything else is reviewed as before.**
 - **An allow rule matches one plain command only.** A command that contains `;`, `&`, `|`, `<`, `>`, `$`, backticks, brackets, wildcards or a line break is always reviewed, so `cargo test; rm -rf src` is not covered by `cargo test *`.
 - **An allow rule trusts the program with any arguments you allow.** Allowed commands still run inside the sandbox, with no network.
@@ -308,7 +309,82 @@ How rules are applied:
 
 The file can also tighten the saved settings. `"read_only": true` denies changes and commands, `"review": "everything"` asks before every tool call, and `"disabled_tools": ["bash"]` turns tools off. These only narrow, so they apply without trust.
 
-`chimera policy show` prints the settings and rules in force. `chimera policy check TOOL --path PATH` or `--command "COMMAND"` says what the rules decide for one action without running it. `chimera policy untrust` withdraws the allow rules. Chat and the ordinary terminal say when a rule allowed or denied an action, and the saved conversation records it.
+### Completion checks
+
+A completion check is a command that must pass before a request that changed something may report that it is done. List them under `gates` in the policy file:
+
+```json
+{
+  "version": 1,
+  "gates": [
+    {"name": "tests", "command": "cargo test --workspace", "timeout_secs": 600},
+    {"name": "lint", "eval": "lint-clean"}
+  ]
+}
+```
+
+A gate has a `name` and either a `command` or `eval`, the name of a check saved with `chimera eval define`. `timeout_secs` is optional (1 to 600; 300 if left out).
+
+What happens:
+
+- When the model says it is finished, CHIMERA runs every check itself, inside the same sandbox as other commands. The model cannot skip them or answer for them.
+- If a check fails, the model is shown the check's name, command, exit code and the end of its output, and is told to fix the cause. It gets three tries.
+- If the checks still fail, or cannot be run, the request ends as **unfinished**, not completed. Your work is saved, and `chimera run` exits with an error.
+- A request that changed nothing (no file change and no command ran) is not checked.
+- Each run of the checks is recorded in the saved conversation and listed by `chimera eval list` with other check results.
+- Checks run only when you have trusted the file, like allow rules. If the file lists checks and is not trusted, a request that changes something ends unfinished and says so; run `chimera policy trust`.
+
+Checks run in the sandbox, so they have no network. A test suite that downloads things needs its dependencies already in place.
+
+### Hooks
+
+A hook is a command CHIMERA runs at a fixed point. A hook can stop something; it can never allow something.
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "before_tool": [{"tool": "write_file", "path": "migrations/**", "command": "./scripts/check-migration.sh"}],
+    "after_tool":  [{"tool": "*_file", "path": "src/**", "command": "cargo fmt --check"}],
+    "run_start":   [{"command": "git diff --quiet"}],
+    "run_end":     [{"command": "./scripts/notify.sh"}]
+  }
+}
+```
+
+| Hook | When it runs | If the command fails |
+| --- | --- | --- |
+| `before_tool` | Before a matching tool call, before you are asked about it. | The call is blocked. The model is shown the command's output as the reason. |
+| `after_tool` | After a matching tool call. | The action stays done. The command's output is added to the result the model sees. |
+| `run_start` | Before a request, before the model is asked anything. | The request does not start. |
+| `run_end` | After a request ends as completed, unfinished or failed. Not after you cancel. | Recorded only. It cannot change the outcome. |
+
+Tool hooks may name a `tool` (`*` matches any run of characters) and a `path` pattern; with neither, the hook covers every tool call. `timeout_secs` is optional (1 to 600; 60 if left out). A command that fails means a non-zero exit code or a timeout.
+
+Hook commands receive these shell variables:
+
+| Variable | Set for | Value |
+| --- | --- | --- |
+| `CHIMERA_TOOL` | Tool hooks | The tool name, such as `write_file`. |
+| `CHIMERA_TARGET` | Tool hooks | The call's path, or its command for the shell tool. Empty otherwise. |
+| `CHIMERA_OUTCOME` | `run_end` | `completed`, `unfinished` or `failed`. |
+
+Hooks run only when you have trusted the file. Until then:
+
+- A tool call covered by a `before_tool` hook is refused, with a message naming `chimera policy trust`. A guard is never skipped silently.
+- Other hooks do not run, and the request says so once.
+
+Hooks run through the sandboxed shell tool. Where that tool is unavailable (PLAN mode, a read-only project, or the shell tool disabled), hooks do not run and the request says so once; nothing can be changed in those modes anyway. Every hook that runs is recorded in the saved conversation with its exit code and output. Hooks that pass are not announced on screen; failures are.
+
+### When a tool call fails
+
+A failed tool call does not end the request. The model is shown the failure and can correct it, for example by reading a file again after an edit did not apply. Other calls the model asked for in the same step are not run until it has seen the failure. Five failed calls in a row end the request.
+
+Three things still end a request at once: you answer **no** to an approval, a tool result is too large to keep, or the conversation is full. To end a request at the first failed tool call, as earlier versions did, set `"stop_on_tool_failure": true` under `agent` in the settings file, or `CHIMERA_STOP_ON_TOOL_FAILURE=true`.
+
+### Inspecting the policy
+
+`chimera policy show` prints the settings, rules, completion checks and hooks, and whether they are in force. `chimera policy check TOOL --path PATH` or `--command "COMMAND"` says what the rules decide for one action without running it. `chimera policy untrust` withdraws the allow rules, completion checks and hooks. Chat and the ordinary terminal say when a rule allowed or denied an action, and the saved conversation records it.
 
 Scripts can use `--format json`. Without interactive review, an action is normally denied. `CHIMERA_WAIT_APPROVAL=1` lets an ordinary run wait for an exact decision from another terminal in the same project. A program reading structured output must still inspect the final result and process exit status.
 
@@ -501,6 +577,9 @@ Inspect destinations with `notify destinations`; disable one with `notify disabl
 | Request timeout | Inspect the service and its model load. Adjust the configured time limits if appropriate. |
 | Tool or file change denied | Inspect saved policy, disabled tools, and the exact pending action. Approval is specific and expires. |
 | Work limit reached | Progress is saved. Resume with a smaller request or intentionally adjust `max_iterations`. |
+| "The completion checks still fail" | The request is unfinished and saved. Read the check output in the message, fix the cause or ask again. See [Completion checks](#completion-checks). |
+| "…the file is not trusted" | Review and trust the policy file with `chimera policy trust` or `/permissions`. |
+| "Blocked by before_tool hook" | A hook in the policy file refused the action. Its output is in the message. |
 | Saved session missing | Run `session list` in the original project folder. |
 | Saved record damaged | Use `session recover SESSION_ID`; preserve the damaged record. |
 | Background job paused | Inspect its saved result and pending approvals before `jobs resume JOB_ID`. |

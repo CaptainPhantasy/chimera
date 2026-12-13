@@ -5,6 +5,7 @@ pub mod agent;
 pub mod compaction;
 pub mod instructions;
 pub mod policy_file;
+pub mod gates;
 pub mod runtime;
 pub mod approval;
 pub mod external_tools;

@@ -36,6 +36,7 @@ async fn run_team(
         project_instructions: cfg.agent.project_instructions,
         context_window: cfg.provider.context_window(),
         compaction: cfg.agent.compaction.parse()?,
+        stop_on_tool_failure: cfg.agent.stop_on_tool_failure,
         ..Default::default()
     };
     let execute = registry.execute(

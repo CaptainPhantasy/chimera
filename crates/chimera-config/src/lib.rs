@@ -162,6 +162,10 @@ pub struct AgentConfig {
     /// (shorten old tool output, then summarize), `trim` (shorten only), or `off`.
     #[serde(default = "default_compaction")]
     pub compaction: String,
+    /// End a request at the first failed tool call. Off by default: the model
+    /// is shown the failure and can correct it.
+    #[serde(default)]
+    pub stop_on_tool_failure: bool,
 }
 
 impl Default for AgentConfig {
@@ -170,6 +174,7 @@ impl Default for AgentConfig {
             max_iterations: default_max_iterations(),
             project_instructions: default_project_instructions(),
             compaction: default_compaction(),
+            stop_on_tool_failure: false,
         }
     }
 }
@@ -341,6 +346,13 @@ impl Config {
         }
         if let Some(value) = env("CHIMERA_COMPACTION") {
             self.agent.compaction = value;
+        }
+        if let Some(value) = env("CHIMERA_STOP_ON_TOOL_FAILURE") {
+            self.agent.stop_on_tool_failure = match value.as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => anyhow::bail!("CHIMERA_STOP_ON_TOOL_FAILURE must be true or false"),
+            };
         }
         parse!(
             "CHIMERA_REQUEST_TIMEOUT_SECS",
@@ -558,6 +570,19 @@ mod tests {
         assert!(Config::load_with_environment(Some(&path), false, |_| None).is_err());
         std::fs::write(&path, r#"{"agent":{"compaction":"maybe"}}"#).unwrap();
         assert!(Config::load_with_environment(Some(&path), false, |_| None).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stopping_at_the_first_failed_tool_call_is_off_unless_asked_for() {
+        assert!(!Config::default().agent.stop_on_tool_failure);
+        let path = std::env::temp_dir().join(format!("chimera-config-strict-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"agent":{"stop_on_tool_failure":true}}"#).unwrap();
+        assert!(Config::load_with_environment(Some(&path), false, |_| None).unwrap().agent.stop_on_tool_failure);
+        let setting = |value: &'static str| Config::load_with_environment(Some(&path), true, move |key| (key == "CHIMERA_STOP_ON_TOOL_FAILURE").then(|| value.into()));
+        assert!(!setting("false").unwrap().agent.stop_on_tool_failure);
+        assert!(setting("1").unwrap().agent.stop_on_tool_failure);
+        assert!(setting("sometimes").is_err());
         std::fs::remove_file(path).unwrap();
     }
 

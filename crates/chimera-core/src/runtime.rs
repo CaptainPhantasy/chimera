@@ -127,12 +127,26 @@ impl SavedSession {
         }
         // The relative paths of files this turn edits, for the rewind snapshot.
         let edited = Arc::new(Mutex::new(Vec::new()));
-        let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone() };
+        // Hooks and completion checks from the project's policy file run through the
+        // same sandboxed shell tool, never through this guarded router, so a hook
+        // cannot set off another hook.
+        let commands = Arc::new(crate::gates::Commands { inner: tools.clone(), root: self.root.clone() });
+        let hooks = Arc::new(crate::gates::HookRunner { commands: commands.clone(), store: store.clone(), session: self.id, events: events.clone(), noticed: Default::default() });
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = crate::gates::ProjectGate { commands, store: store.clone(), session: self.id, events: events.clone(), changed: changed.clone() };
+        let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone(), hooks: hooks.clone(), changed };
         let setup = async {
             // Order: the configured prompt, the project's instruction files, then saved facts.
             let mut with_instructions = config.clone();
             with_instructions.system_prompt.push_str(&instructions.prompt);
-            Ok::<_, anyhow::Error>((config_with_project_memory(&self.root, &with_instructions).await?, agent::build_tool_definitions(&guarded).await?))
+            let prepared = (config_with_project_memory(&self.root, &with_instructions).await?, agent::build_tool_definitions(&guarded).await?);
+            if let Some(loaded) = crate::policy_file::load(&self.root)? {
+                if !loaded.trusted && !loaded.file.gates.is_empty() {
+                    let _ = events.send(RunEvent::Update { kind: "gate".into(), value: json!({"notice": format!("{} lists completion checks, but the file is not trusted. A request that changes something will end unfinished until you run `chimera policy trust`.", crate::policy_file::POLICY_FILE)}) }).await;
+                }
+                hooks.run_start(&loaded).await?;
+            }
+            Ok::<_, anyhow::Error>(prepared)
         }.await;
         let (effective_config, definitions) = match setup {
             Ok(prepared) => prepared,
@@ -239,7 +253,7 @@ impl SavedSession {
                 }
             };
             let run = agent::run_agent_loop_with_history(provider, &guarded, model, objective,
-                agent::AgentLoopContext { creature_id: self.id, config: &effective_config, available_tools: &definitions }, &self.messages, &mut callback);
+                agent::AgentLoopContext { creature_id: self.id, config: &effective_config, available_tools: &definitions, gate: Some(&gate) }, &self.messages, &mut callback);
             tokio::pin!(run);
             tokio::select! {
                 biased;
@@ -272,11 +286,13 @@ impl SavedSession {
                     }),
                 }).await?;
                 checkpoint_edited_files(&store, self.id, &edited).await;
-                store.close(self.id, match result.done_reason {
+                let status = match result.done_reason {
                     agent::DoneReason::FinalAnswer => "completed",
-                    agent::DoneReason::MaxIterations => "unfinished",
+                    agent::DoneReason::MaxIterations | agent::DoneReason::GateFailed => "unfinished",
                     agent::DoneReason::Error => "failed",
-                }).await?;
+                };
+                hooks.run_end(&self.root, status).await;
+                store.close(self.id, status).await?;
                 Ok(result)
             }
             Err(error) => {
@@ -291,6 +307,8 @@ impl SavedSession {
                     key: "run_error".into(), payload: json!({"error":format!("{error:#}")}),
                 }).await?;
                 checkpoint_edited_files(&store, self.id, &edited).await;
+                // A cancelled request stops at once; its end hooks are not run.
+                if !*cancellation.borrow() { hooks.run_end(&self.root, "failed").await; }
                 store.close(self.id, if *cancellation.borrow() { "cancelled" } else { "failed" }).await?;
                 Err(error)
             }
@@ -365,6 +383,9 @@ struct SavedRouter {
     store: Arc<FileSessionStore>, session: Uuid,
     root:PathBuf,
     edited: Arc<Mutex<Vec<PathBuf>>>,
+    hooks: Arc<crate::gates::HookRunner>,
+    /// Set once a tool that can change something has succeeded.
+    changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct CancelApproval { store:crate::approval::ApprovalStore,id:Uuid }
@@ -392,12 +413,15 @@ impl ToolRouter for SavedRouter {
         use crate::policy_file::{self,Verdict,POLICY_FILE};
         anyhow::ensure!(descriptor.read_only || !policy_file::targets_policy_file(&call,&self.root),
             "{POLICY_FILE} holds the rules this agent runs under, so only you can change it");
-        let verdict=policy_file::load(&self.root)?.map(|rules|rules.evaluate(&call,&self.root)).unwrap_or(Verdict::Ask);
+        let loaded=policy_file::load(&self.root)?;
+        let verdict=loaded.as_ref().map(|rules|rules.evaluate(&call,&self.root)).unwrap_or(Verdict::Ask);
         if let Verdict::Deny {rule,reason}=&verdict {
             self.store.append_event(self.session, SessionEvent::Custom {key:"policy_denied".into(),payload:json!({"tool":call.tool,"rule":rule,"reason":reason})}).await?;
             let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"denied","tool":call.tool,"rule":rule,"reason":reason})}).await;
             anyhow::bail!("denied by rule {rule} in {POLICY_FILE}: {reason}");
         }
+        // A hook can stop an action before anyone is asked about it. It can never allow one.
+        if let Some(loaded)=&loaded {self.hooks.before_tool(loaded,&call).await?;}
         let allowed_by_rule=match verdict {Verdict::Allow {rule}=>Some(rule),_=>None};
         let inner_approval=self.inner.approval_required(&call).await?;
         // The project's autonomy level can let work inside the project run
@@ -449,7 +473,8 @@ impl ToolRouter for SavedRouter {
                 }
             };
             self.store.append_event(self.session, SessionEvent::ApprovalDecided { action, approved }).await?;
-            anyhow::ensure!(approved, "action denied or approval expired: {}", call.tool);
+            // The person's "no" ends the request; the model is not asked to find another way.
+            if !approved { return Err(agent::StopRequest(format!("action denied or approval expired: {}", call.tool)).into()); }
             policy.check(&call.tool,descriptor.read_only)?;
             approvals.consume(id,self.session,&call)?;
             if inner_approval {self.inner.approve_once(&call).await?;}
@@ -458,7 +483,11 @@ impl ToolRouter for SavedRouter {
         self.store.append_event(self.session, SessionEvent::ToolCalled {
             tool: call.tool.clone(), args: call.args.clone(),
         }).await?;
-        let result = self.inner.call(call.clone()).await;
+        let mut result = self.inner.call(call.clone()).await;
+        if let Ok(done)=&mut result {
+            if done.ok && !descriptor.read_only {self.changed.store(true,std::sync::atomic::Ordering::SeqCst);}
+            if let Some(loaded)=&loaded {self.hooks.after_tool(loaded,&call,done).await;}
+        }
         if result.is_ok() && matches!(call.tool.as_str(), "write_file" | "edit_file") {
             if let Some(path) = edited_relative_path(&call.args) {
                 let mut edited = self.edited.lock().unwrap();
@@ -802,6 +831,169 @@ mod tests {
         let recorded: Vec<&str> = state.events.iter().filter_map(|event| match event { SessionEvent::Custom { key, .. } if key.starts_with("policy_") => Some(key.as_str()), _ => None }).collect();
         assert_eq!(recorded, ["policy_denied", "policy_allowed", "policy_denied"]);
     }
+    /// Gives the queued answers in order and keeps every request it was sent.
+    struct Scripted { answers: Mutex<std::collections::VecDeque<CompletionResponse>>, requests: Mutex<Vec<Vec<Message>>> }
+    impl Scripted {
+        fn new(answers: Vec<CompletionResponse>) -> Self { Self { answers: Mutex::new(answers.into()), requests: Mutex::new(Vec::new()) } }
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for Scripted {
+        fn name(&self) -> &str { "controlled-script" }
+        async fn complete(&self, request: &CompletionRequest) -> std::result::Result<CompletionResponse,LlmError> {
+            self.requests.lock().unwrap().push(request.messages.clone());
+            Ok(self.answers.lock().unwrap().pop_front().expect("the model was asked more often than the test expects"))
+        }
+    }
+    fn says(text: &str) -> CompletionResponse {
+        CompletionResponse { content: Some(text.into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None }
+    }
+    fn writes(id: &str, path: &str, content: &str) -> CompletionResponse {
+        CompletionResponse { content: None, tool_calls: vec![chimera_llm::ToolCall { id: id.into(), kind: "function".into(), function: chimera_llm::FunctionCall { name: "write_file".into(), arguments: json!({"path":path,"content":content}).to_string() } }], finish_reason: Some("tool_calls".into()), usage: None }
+    }
+    fn custom_events(state: &chimera_session::SessionState, wanted: &str) -> Vec<Value> {
+        state.events.iter().filter_map(|event| match event { SessionEvent::Custom { key, payload } if key == wanted => Some(payload.clone()), _ => None }).collect()
+    }
+    /// A project at autonomy "high" whose display refuses every prompt and counts them.
+    async fn unattended_project(name: &str) -> (PathBuf, SavedSession, Arc<dyn ToolRouter>, mpsc::Sender<RunEvent>, watch::Receiver<bool>, Arc<Mutex<usize>>) {
+        let project = root().canonicalize().unwrap();
+        crate::approval::PolicyStore::new(project.clone()).change(|p| { p.autonomy = "high".into(); Ok(()) }).unwrap();
+        let saved = SavedSession::create(project.clone(), name).await.unwrap();
+        let tools: Arc<dyn ToolRouter> = Arc::new(chimera_tools::DefaultToolRouter::new(Some(project.clone())));
+        let (events, mut receive) = event_channel();
+        let (cancel, cancelled) = watch::channel(false);
+        std::mem::forget(cancel);
+        let prompts = Arc::new(Mutex::new(0));
+        let seen = prompts.clone();
+        tokio::spawn(async move {
+            while let Some(event) = receive.recv().await {
+                if let RunEvent::Approval { answer, .. } = event { *seen.lock().unwrap() += 1; let _ = answer.send(false); }
+            }
+        });
+        (project, saved, tools, events, cancelled, prompts)
+    }
+
+    #[tokio::test]
+    async fn a_request_that_changed_something_is_not_done_until_the_projects_checks_pass() {
+        use crate::policy_file::{self, POLICY_FILE};
+        let (project, mut saved, tools, events, cancelled, prompts) = unattended_project("gates").await;
+        let rules = r#"{"version":1,"gates":[{"name":"answer-is-42","command":"grep -qx 42 answer.txt || { echo \"answer.txt holds $(cat answer.txt)\"; exit 1; }"}]}"#;
+        std::fs::write(project.join(POLICY_FILE), rules).unwrap();
+        macro_rules! ask { ($provider:expr, $text:expr) => {
+            saved.run($provider, tools.clone(), "test", $text, &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap()
+        }; }
+
+        // 1. A request that only answers has nothing to check, trusted file or not.
+        let provider = Scripted::new(vec![says("it is a text file")]);
+        let result = ask!(&provider, "what is answer.txt?");
+        assert!(matches!(result.done_reason, agent::DoneReason::FinalAnswer));
+
+        // 2. Nobody has trusted the file, so its command cannot run, and a request that
+        //    changed something cannot be reported as done.
+        let provider = Scripted::new(vec![writes("w1", "answer.txt", "41"), says("done")]);
+        let result = ask!(&provider, "write the answer");
+        assert!(matches!(result.done_reason, agent::DoneReason::GateFailed));
+        assert!(result.error.as_deref().unwrap().contains("chimera policy trust"), "{:?}", result.error);
+
+        // 3. Trusted: the first "done" is refused with the check's own output, the model
+        //    fixes the file, and only then is the answer final.
+        policy_file::trust(&project, rules).unwrap();
+        let provider = Scripted::new(vec![writes("w2", "answer.txt", "41"), says("done"), writes("w3", "answer.txt", "42"), says("done, and checked")]);
+        let result = ask!(&provider, "write the answer");
+        assert!(matches!(result.done_reason, agent::DoneReason::FinalAnswer), "{:?}", result.error);
+        assert_eq!(result.final_answer.as_deref(), Some("done, and checked"));
+        assert_eq!(std::fs::read_to_string(project.join("answer.txt")).unwrap(), "42");
+        let requests = provider.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 4);
+        let told = requests[2].last().unwrap().content.clone().unwrap();
+        assert!(told.contains("[CHIMERA completion check]") && told.contains("answer-is-42") && told.contains("answer.txt holds 41"), "{told}");
+
+        // 4. A model that never fixes it gets three tries; then the request is unfinished.
+        let provider = Scripted::new(vec![writes("w4", "answer.txt", "40"), says("done"), says("really done"), says("it is done")]);
+        let result = ask!(&provider, "write the answer");
+        assert!(matches!(result.done_reason, agent::DoneReason::GateFailed), "{:?}", result.error);
+        assert!(result.error.as_deref().unwrap().contains("still fail after 3 attempts"));
+
+        // The record shows every check run, and how each request ended. Nothing asked the person.
+        let state = saved.store.load(saved.id).await.unwrap();
+        let gates = custom_events(&state, "gate");
+        let summary: Vec<String> = gates.iter().map(|gate| if gate["skipped"].is_string() { "skipped".into() } else { format!("{}", gate["passed"]) }).collect();
+        assert_eq!(summary, ["skipped", "false", "true", "false", "false", "false"]);
+        assert_eq!(gates[1]["checks"][0]["gate"], "answer-is-42");
+        assert_eq!(gates[1]["checks"][0]["exit_code"], 1);
+        let outcomes: Vec<String> = custom_events(&state, "run_outcome").iter().map(|outcome| outcome["outcome"].as_str().unwrap().to_string()).collect();
+        assert_eq!(outcomes, ["completed", "unfinished", "completed", "unfinished"]);
+        assert_eq!(*prompts.lock().unwrap(), 0);
+        // The checks were run by the evaluator, so `chimera eval` reports list them too.
+        let stored = chimera_eval::FileEvaluator::new(project.clone(), Arc::new(crate::gates::Commands { inner: tools.clone(), root: project.clone() })).reports().unwrap();
+        assert_eq!(stored.len(), 5);
+        assert!(stored.iter().all(|report| report.request.name == "gate: answer-is-42"));
+    }
+
+    #[tokio::test]
+    async fn hooks_run_around_tool_calls_and_requests_and_can_only_stop_things() {
+        use crate::policy_file::{self, POLICY_FILE};
+        let (project, mut saved, tools, events, cancelled, prompts) = unattended_project("hooks").await;
+        for folder in ["src", "secrets"] { std::fs::create_dir(project.join(folder)).unwrap(); }
+        let rules = r#"{"version":1,"hooks":{
+            "before_tool":[{"tool":"write_file","path":"secrets/**","command":"echo \"no writes to $CHIMERA_TARGET\"; exit 3"}],
+            "after_tool":[{"tool":"write_file","command":"echo \"$CHIMERA_TOOL $CHIMERA_TARGET\" >> hook.log; test \"$CHIMERA_TARGET\" != src/bad.rs || { echo 'lint: bad.rs is not allowed'; exit 1; }"}],
+            "run_start":[{"command":"echo start >> hook.log"}],
+            "run_end":[{"command":"echo \"end $CHIMERA_OUTCOME\" >> hook.log"}]}}"#;
+        std::fs::write(project.join(POLICY_FILE), rules).unwrap();
+        macro_rules! ask { ($path:expr) => {
+            saved.run(&WriteNamedFile, tools.clone(), "test", $path, &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await.unwrap()
+        }; }
+        let last_tool_result = |saved: &SavedSession| saved.messages.iter().rev().find(|m| m.role == chimera_llm::Role::Tool).unwrap().content.clone().unwrap();
+
+        // 1. Untrusted: no command from the file runs. An action its guard covers is refused
+        //    with the reason; other work goes ahead.
+        ask!("secrets/key.txt");
+        assert!(!project.join("secrets/key.txt").exists());
+        assert!(last_tool_result(&saved).contains("chimera policy trust"));
+        ask!("src/ok.rs");
+        assert!(project.join("src/ok.rs").exists());
+        assert!(!project.join("hook.log").exists());
+
+        // 2. Trusted: the guard runs and blocks with its own output.
+        policy_file::trust(&project, rules).unwrap();
+        ask!("secrets/key.txt");
+        assert!(!project.join("secrets/key.txt").exists());
+        let refusal = last_tool_result(&saved);
+        assert!(refusal.contains("blocked by before_tool hook 1") && refusal.contains("no writes to secrets/key.txt") && refusal.contains("exit 3"), "{refusal}");
+
+        // 3. A failing after_tool hook does not undo the action; the model is shown its output.
+        ask!("src/bad.rs");
+        assert!(project.join("src/bad.rs").exists());
+        let seen = last_tool_result(&saved);
+        assert!(seen.contains("after_tool_hooks_failed") && seen.contains("lint: bad.rs is not allowed"), "{seen}");
+        ask!("src/good.rs");
+        assert!(!last_tool_result(&saved).contains("after_tool_hooks_failed"));
+
+        // Each request ran its start and end hooks, and each write its after hook, in order.
+        assert_eq!(std::fs::read_to_string(project.join("hook.log")).unwrap(),
+            "start\nend completed\nstart\nwrite_file src/bad.rs\nend completed\nstart\nwrite_file src/good.rs\nend completed\n");
+
+        // 4. A failing run_start hook stops the request before the model is asked.
+        let stops = rules.replace("echo start >> hook.log", "echo 'the build tree is dirty'; exit 1");
+        std::fs::write(project.join(POLICY_FILE), &stops).unwrap();
+        policy_file::trust(&project, &stops).unwrap();
+        let provider = Scripted::new(vec![]);
+        let stopped = saved.run(&provider, tools.clone(), "test", "src/never.rs", &AgentConfig::default(), RunChannels { events: events.clone(), cancellation: cancelled.clone() }).await;
+        let reason = format!("{:#}", stopped.unwrap_err());
+        assert!(reason.contains("run_start hook 1") && reason.contains("the build tree is dirty"), "{reason}");
+        assert!(provider.requests.lock().unwrap().is_empty());
+
+        // Every hook that ran is in the record with its result; nothing asked the person.
+        let state = saved.store.load(saved.id).await.unwrap();
+        let hooks = custom_events(&state, "hook");
+        let ran: Vec<String> = hooks.iter().filter(|hook| hook["point"].is_string()).map(|hook| format!("{} {}", hook["point"].as_str().unwrap(), hook["passed"])).collect();
+        assert_eq!(ran, ["run_start true", "before_tool false", "run_end true", "run_start true", "after_tool false", "run_end true",
+            "run_start true", "after_tool true", "run_end true", "run_start false"]);
+        assert_eq!(hooks.iter().filter(|hook| hook["notice"].is_string()).count(), 2, "one notice per request while untrusted");
+        assert_eq!(*prompts.lock().unwrap(), 0);
+        assert!(crate::gates::describe("hook", &hooks.iter().find(|hook| hook["passed"] == false).unwrap().clone()).unwrap().contains("failed with exit code 3"));
+    }
+
     #[tokio::test]
     async fn autonomy_levels_let_project_edits_run_without_a_prompt_and_deny_rules_still_win() {
         use crate::approval::PolicyStore;

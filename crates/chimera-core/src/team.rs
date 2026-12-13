@@ -639,6 +639,7 @@ impl TeamRegistry {
                     r.final_answer,
                     Some("iteration limit reached".into()),
                 ),
+                DoneReason::GateFailed => (TeamStatus::Unfinished, r.final_answer, r.error),
                 DoneReason::Error => (TeamStatus::Failed, r.final_answer, r.error),
             },
             Err(e) => (

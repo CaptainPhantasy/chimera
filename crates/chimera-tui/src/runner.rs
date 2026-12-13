@@ -1320,6 +1320,7 @@ async fn run_screen(
                             "iteration" => tui.status.iteration = value.as_u64().or_else(|| value["n"].as_u64()).unwrap_or(0) as usize,
                             // Shown when it first applies and again only when it changes.
                             "policy" => tui.notice(&chimera_core::policy_file::describe_decision(&value)),
+                            "hook" | "gate" => if let Some(line) = chimera_core::gates::describe(&kind, &value) { tui.notice(&line); },
                             "compaction" => if let Some(line) = chimera_core::compaction::describe(&value) {
                                 if value["stage"] != "result" { tui.status.context_tokens = value["after_bytes"].as_u64().unwrap_or(0) / 4; }
                                 tui.notice(&line);
@@ -1357,6 +1358,7 @@ async fn run_screen(
                         match result.done_reason {
                             DoneReason::FinalAnswer => ("Answer saved.".into(), SystemKind::Success),
                             DoneReason::MaxIterations => ("Stopped at the work limit. Progress saved; the request is unfinished.".into(), SystemKind::Warning),
+                            DoneReason::GateFailed => (result.error.unwrap_or_else(|| "The completion checks did not pass. Progress saved; the request is unfinished.".into()), SystemKind::Warning),
                             DoneReason::Error => (result.error.unwrap_or_else(|| "Run failed. Progress saved.".into()), SystemKind::Error),
                         }
                     }
@@ -1770,7 +1772,7 @@ async fn run_screen(
                 let agent_config = AgentConfig { max_iterations: config.agent.max_iterations, temperature: Some(config.provider.temperature), max_tokens: Some(config.provider.max_tokens), project_instructions: config.agent.project_instructions,
                     // This chat's /context setting first, then the size saved for this model.
                     context_window: tui.status.context_window.or(config.provider.context_window()),
-                    compaction: config.agent.compaction.parse().unwrap_or_default(), ..Default::default() };
+                    compaction: config.agent.compaction.parse().unwrap_or_default(), stop_on_tool_failure: config.agent.stop_on_tool_failure, ..Default::default() };
                 let policy = if plan { chimera_tools::ToolPolicy::read_only() } else { chimera_tools::ToolPolicy::supervised() };
                 let tools: Arc<dyn chimera_tools::ToolRouter> = match external.attached() {
                     Some(attached) if !plan => attached,

@@ -47,7 +47,7 @@ Plain text sends a request in the selected mode. Text sent while a request is ru
 | `/approve` | Reopen the review panel for the waiting action. The panel shows the exact change; refusing is selected by default. |
 | `/deny` | Reject the waiting action. |
 | `/diff` | Review staged, unstaged and untracked project changes. Read-only; protected files are left out. |
-| `/permissions` | See and change autonomy, project read-only, disabled tools and pending approvals in one place, and review and trust the rules in `chimera-policy.json`. Allowing more asks you to confirm. |
+| `/permissions` | See and change autonomy, project read-only, disabled tools and pending approvals in one place, and review and trust the rules, completion checks and hooks in `chimera-policy.json`. Allowing more asks you to confirm. |
 | `/auto` | Show how much runs without asking. |
 | `/auto LEVEL` | Set it: `medium` asks for changes and commands, `edits` lets file changes run, `high` also lets sandboxed commands run. |
 | `/rewind` | List the automatic snapshots of files edited by earlier turns, preview a restore, and restore after you confirm. |
@@ -171,7 +171,7 @@ chimera tool disable bash
 chimera tool enable bash
 ```
 
-`policy show` includes the rules in the project's `chimera-policy.json`. `policy trust` shows that file's allow rules and puts them in force after you type `yes`; it needs a terminal. `policy untrust` withdraws them. `policy check` says what the rules decide for one action without running it. See [the policy file](USER_MANUAL.md#the-policy-file). `policy edit` prints the saved-settings path and guidance; it does not open an editor. `none` stops agent tools, `low` reviews every tool action, and `medium` reviews changes and commands. `edits` lets file changes in the project run without asking, and `high` also lets sandboxed commands run; deny rules still apply. `leash all` selects review of every action. Health checks show registration, not a successful real call. Generic tool tests support `glob`, `grep`, and `git_status` only. `approve plan` is deliberately unavailable; approve exact actions instead.
+`policy show` includes the rules, completion checks and hooks in the project's `chimera-policy.json`. `policy trust` shows that file's allow rules and every command its completion checks and hooks would run, and puts them in force after you type `yes`; it needs a terminal. `policy untrust` withdraws them. `policy check` says what the rules decide for one action without running it. See [the policy file](USER_MANUAL.md#the-policy-file). `policy edit` prints the saved-settings path and guidance; it does not open an editor. `none` stops agent tools, `low` reviews every tool action, and `medium` reviews changes and commands. `edits` lets file changes in the project run without asking, and `high` also lets sandboxed commands run; deny rules still apply. `leash all` selects review of every action. Health checks show registration, not a successful real call. Generic tool tests support `glob`, `grep`, and `git_status` only. `approve plan` is deliberately unavailable; approve exact actions instead.
 
 ## Specialists and saved command environments
 

@@ -70,6 +70,89 @@ pub struct PolicyFile {
     pub disabled_tools: BTreeSet<String>,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Checks that must pass before a request that changed something may
+    /// report that it is done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<Gate>,
+    /// Commands the harness runs around tool calls and requests.
+    #[serde(default, skip_serializing_if = "Hooks::is_empty")]
+    pub hooks: Hooks,
+}
+
+/// One completion check: either a command given here, or the name of a check
+/// saved with `chimera eval define`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// A command run at a fixed point. It can stop an action; it can never allow one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    /// Tool name for tool hooks; `*` matches any run of characters. Absent means every tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Project-relative path pattern for tools that take a `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
+    /// Before a tool call. A failing command blocks the call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_tool: Vec<Hook>,
+    /// After a tool call. A failing command's output is added to the result the model sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_tool: Vec<Hook>,
+    /// Before a request starts. A failing command stops the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_start: Vec<Hook>,
+    /// After a request ends, whatever the outcome. Recorded; cannot change the outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_end: Vec<Hook>,
+}
+
+impl Hooks {
+    pub fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+    pub fn count(&self) -> usize {
+        self.before_tool.len() + self.after_tool.len() + self.run_start.len() + self.run_end.len()
+    }
+}
+
+const COMMAND_BYTES: usize = 16 * 1024;
+const GATE_LIMIT: usize = 32;
+const HOOK_LIMIT: usize = 32;
+
+fn check_command(what: &str, command: &str, timeout_secs: Option<u64>) -> Result<()> {
+    anyhow::ensure!(
+        !command.trim().is_empty() && command.len() <= COMMAND_BYTES && !command.contains('\0'),
+        "{what} in {POLICY_FILE} needs a command of at most {COMMAND_BYTES} bytes"
+    );
+    anyhow::ensure!(
+        timeout_secs.is_none_or(|seconds| (1..=600).contains(&seconds)),
+        "{what} in {POLICY_FILE} needs a timeout between 1 and 600 seconds"
+    );
+    Ok(())
+}
+
+/// Quote one value for `sh` so it is passed to a hook as a single argument.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\0', "").replace('\'', "'\\''"))
 }
 
 /// A valid policy file and whether its allow rules are in force.
@@ -146,6 +229,48 @@ pub fn parse(text: &str) -> Result<PolicyFile> {
             path_glob(path).with_context(|| format!("rule {number} in {POLICY_FILE} has an invalid path pattern"))?;
         }
     }
+    anyhow::ensure!(file.gates.len() <= GATE_LIMIT, "{POLICY_FILE} has more than {GATE_LIMIT} gates");
+    let mut names = BTreeSet::new();
+    for gate in &file.gates {
+        anyhow::ensure!(
+            !gate.name.trim().is_empty() && gate.name.len() <= 100 && names.insert(gate.name.as_str()),
+            "each gate in {POLICY_FILE} needs its own name of at most 100 bytes"
+        );
+        let what = format!("gate {:?}", gate.name);
+        match (&gate.command, &gate.eval) {
+            (Some(command), None) => check_command(&what, command, gate.timeout_secs)?,
+            (None, Some(eval)) => anyhow::ensure!(
+                !eval.trim().is_empty() && eval.len() <= 128 && gate.timeout_secs.is_none(),
+                "{what} in {POLICY_FILE} names a saved check; its timeout is set where the check is defined"
+            ),
+            _ => anyhow::bail!("{what} in {POLICY_FILE} needs either a command or the name of a saved check (eval), not both"),
+        }
+    }
+    for (kind, hooks, on_tool) in [
+        ("before_tool", &file.hooks.before_tool, true),
+        ("after_tool", &file.hooks.after_tool, true),
+        ("run_start", &file.hooks.run_start, false),
+        ("run_end", &file.hooks.run_end, false),
+    ] {
+        anyhow::ensure!(hooks.len() <= HOOK_LIMIT, "{POLICY_FILE} has more than {HOOK_LIMIT} {kind} hooks");
+        for (index, hook) in hooks.iter().enumerate() {
+            let what = format!("{kind} hook {}", index + 1);
+            check_command(&what, &hook.command, hook.timeout_secs)?;
+            anyhow::ensure!(
+                on_tool || (hook.tool.is_none() && hook.path.is_none()),
+                "{what} in {POLICY_FILE} cannot name a tool or path; only tool hooks can"
+            );
+            for pattern in [&hook.tool, &hook.path].into_iter().flatten() {
+                anyhow::ensure!(
+                    !pattern.trim().is_empty() && pattern.len() <= PATTERN_BYTES && !pattern.contains('\0'),
+                    "{what} in {POLICY_FILE} has an empty or oversized value"
+                );
+            }
+            if let Some(path) = &hook.path {
+                path_glob(path).with_context(|| format!("{what} in {POLICY_FILE} has an invalid path pattern"))?;
+            }
+        }
+    }
     Ok(file)
 }
 
@@ -173,7 +298,91 @@ pub fn revoke_trust(root: &Path) -> Result<()> {
     })
 }
 
+impl Hook {
+    /// Whether this tool hook covers a call. A hook with a path covers only
+    /// calls with a path inside the project that matches it.
+    pub fn covers(&self, call: &ToolCall, root: &Path) -> bool {
+        if self.tool.as_deref().is_some_and(|pattern| !wildcard(pattern, &call.tool)) {
+            return false;
+        }
+        let Some(pattern) = &self.path else { return true };
+        let Some(relative) = call.args.get("path").and_then(|value| value.as_str()).and_then(|path| relative_path(path, root)) else { return false };
+        path_glob(pattern).is_ok_and(|glob| glob.is_match(&relative))
+    }
+
+    /// The command line for a tool hook. The tool name and the call's path or
+    /// command are given as `CHIMERA_TOOL` and `CHIMERA_TARGET`, safely quoted,
+    /// so any ordinary command works unchanged and a script can read them.
+    pub fn command_for(&self, call: &ToolCall) -> String {
+        let target = ["path", "command"].iter().find_map(|key| call.args.get(key).and_then(|value| value.as_str())).unwrap_or("");
+        with_variables(&self.command, &[("CHIMERA_TOOL", &call.tool), ("CHIMERA_TARGET", target)])
+    }
+
+    /// The command line for a request hook. `outcome` is empty before the
+    /// request and `completed`, `unfinished` or `failed` after it.
+    pub fn command_for_request(&self, outcome: &str) -> String {
+        with_variables(&self.command, &[("CHIMERA_OUTCOME", outcome)])
+    }
+}
+
+/// Put values in front of a command as exported shell variables.
+fn with_variables(command: &str, variables: &[(&str, &str)]) -> String {
+    let mut line = String::new();
+    for (name, value) in variables {
+        line.push_str(&format!("export {name}={}\n", shell_quote(value)));
+    }
+    line.push_str(command);
+    line
+}
+
+impl Gate {
+    /// One readable line, for the screen and for the trust question.
+    pub fn describe(&self) -> String {
+        match (&self.command, &self.eval) {
+            (Some(command), _) => format!("completion check {:?} runs `{command}`", self.name),
+            (None, Some(eval)) => format!("completion check {:?} runs the saved check {eval:?}", self.name),
+            (None, None) => format!("completion check {:?}", self.name),
+        }
+    }
+}
+
+impl Hook {
+    /// One readable line. `point` is where the hook runs, such as `before_tool`.
+    pub fn describe(&self, point: &str) -> String {
+        let mut text = format!("{point} hook");
+        match (&self.tool, &self.path) {
+            (Some(tool), Some(path)) => text.push_str(&format!(" for {tool} on {path}")),
+            (Some(tool), None) => text.push_str(&format!(" for {tool}")),
+            (None, Some(path)) => text.push_str(&format!(" on {path}")),
+            (None, None) => {}
+        }
+        text.push_str(&format!(" runs `{}`", self.command));
+        text
+    }
+}
+
+impl Hooks {
+    /// Every hook with the point it runs at, in file order.
+    pub fn all(&self) -> impl Iterator<Item = (&'static str, &Hook)> {
+        [("before_tool", &self.before_tool), ("after_tool", &self.after_tool), ("run_start", &self.run_start), ("run_end", &self.run_end)]
+            .into_iter()
+            .flat_map(|(point, hooks)| hooks.iter().map(move |hook| (point, hook)))
+    }
+}
+
 impl PolicyFile {
+    /// Whether the file asks the harness to run commands of its own.
+    pub fn runs_commands(&self) -> bool {
+        !self.gates.is_empty() || !self.hooks.is_empty()
+    }
+    /// The commands the harness itself would run once the file is trusted, one line each.
+    pub fn command_lines(&self) -> Vec<String> {
+        self.gates.iter().map(Gate::describe).chain(self.hooks.all().map(|(point, hook)| hook.describe(point))).collect()
+    }
+    /// Whether trusting the file would put anything in force.
+    pub fn needs_trust(&self) -> bool {
+        self.allow_rules().next().is_some() || self.runs_commands()
+    }
     pub fn allow_rules(&self) -> impl Iterator<Item = (usize, &Rule)> {
         self.rules.iter().enumerate().filter(|(_, rule)| rule.effect == Effect::Allow)
     }
@@ -532,5 +741,90 @@ mod tests {
         assert_eq!(file.rules[3].describe(), "allow edit_file on src/**");
         assert_eq!(file.allow_rules().count(), 3);
         assert_eq!(file.deny_rules().count(), 2);
+    }
+
+    const WITH_CHECKS: &str = r#"{
+        "version": 1,
+        "gates": [
+            {"name": "tests", "command": "cargo test --workspace", "timeout_secs": 600},
+            {"name": "lint", "eval": "lint-clean"}
+        ],
+        "hooks": {
+            "before_tool": [{"tool": "bash", "command": "./scripts/guard.sh"}],
+            "after_tool": [{"tool": "*_file", "path": "src/**/*.rs", "command": "cargo fmt --check"}],
+            "run_start": [{"command": "git status --short"}],
+            "run_end": [{"command": "./scripts/notify.sh", "timeout_secs": 30}]
+        }
+    }"#;
+
+    #[test]
+    fn gates_and_hooks_are_read_and_matched_to_tool_calls() {
+        let file = parse(WITH_CHECKS).unwrap();
+        assert!(file.runs_commands() && file.hooks.count() == 4);
+        assert_eq!(file.gates[0].command.as_deref(), Some("cargo test --workspace"));
+        assert_eq!(file.gates[1].eval.as_deref(), Some("lint-clean"));
+        assert!(!parse(EXAMPLE).unwrap().runs_commands());
+        // A file without them is written back without the new keys.
+        assert!(!serde_json::to_string(&parse(EXAMPLE).unwrap()).unwrap().contains("hooks"));
+        let root = Path::new("/project");
+        let guard = &file.hooks.before_tool[0];
+        assert!(guard.covers(&call("bash", json!({"command": "ls"})), root));
+        assert!(!guard.covers(&call("write_file", json!({"path": "src/a.rs"})), root));
+        let format = &file.hooks.after_tool[0];
+        assert!(format.covers(&call("edit_file", json!({"path": "src/deep/a.rs"})), root));
+        assert!(format.covers(&call("write_file", json!({"path": "/project/src/a.rs"})), root));
+        for (tool, args) in [("edit_file", json!({"path": "docs/a.md"})), ("edit_file", json!({"path": "../src/a.rs"})), ("glob", json!({"path": "src/a.rs"})), ("bash", json!({"command": "ls"}))] {
+            assert!(!format.covers(&call(tool, args.clone()), root), "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn checks_and_hooks_describe_themselves_for_the_trust_question() {
+        let file = parse(r#"{"version":1,
+            "gates":[{"name":"tests","command":"cargo test"},{"name":"lint","eval":"lint-clean"}],
+            "hooks":{"before_tool":[{"tool":"write_file","path":"secrets/**","command":"exit 1"}],"run_end":[{"command":"./notify.sh"}]}}"#).unwrap();
+        assert!(file.needs_trust() && file.runs_commands());
+        assert_eq!(file.command_lines(), [
+            "completion check \"tests\" runs `cargo test`",
+            "completion check \"lint\" runs the saved check \"lint-clean\"",
+            "before_tool hook for write_file on secrets/** runs `exit 1`",
+            "run_end hook runs `./notify.sh`",
+        ]);
+        let plain = parse(r#"{"version":1,"rules":[{"effect":"deny","tool":"bash"}]}"#).unwrap();
+        assert!(!plain.needs_trust() && plain.command_lines().is_empty());
+    }
+
+    #[test]
+    fn a_hook_receives_the_tool_and_target_as_quoted_variables() {
+        let hook = Hook { tool: None, path: None, command: "cargo fmt --check".into(), timeout_secs: None };
+        assert_eq!(
+            hook.command_for(&call("write_file", json!({"path": "src/a b.rs", "content": "x"}))),
+            "export CHIMERA_TOOL='write_file'\nexport CHIMERA_TARGET='src/a b.rs'\ncargo fmt --check"
+        );
+        // Text chosen by the model cannot break out of its value.
+        let hostile = "x'; rm -rf . #$(id)`id`\n";
+        let line = hook.command_for(&call("bash", json!({"command": hostile})));
+        assert_eq!(line, "export CHIMERA_TOOL='bash'\nexport CHIMERA_TARGET='x'\\''; rm -rf . #$(id)`id`\n'\ncargo fmt --check");
+        assert!(hook.command_for(&call("git_status", json!({}))).contains("CHIMERA_TARGET=''"));
+        assert_eq!(hook.command_for_request("completed"), "export CHIMERA_OUTCOME='completed'\ncargo fmt --check");
+    }
+
+    #[test]
+    fn unusable_gates_and_hooks_are_errors_that_name_the_problem() {
+        for (text, problem) in [
+            (r#"{"version":1,"gates":[{"name":"a","command":"true"},{"name":"a","command":"true"}]}"#, "its own name"),
+            (r#"{"version":1,"gates":[{"name":"a"}]}"#, "either a command or the name of a saved check"),
+            (r#"{"version":1,"gates":[{"name":"a","command":"true","eval":"x"}]}"#, "either a command or the name of a saved check"),
+            (r#"{"version":1,"gates":[{"name":"a","command":" "}]}"#, "needs a command"),
+            (r#"{"version":1,"gates":[{"name":"a","command":"true","timeout_secs":0}]}"#, "timeout between 1 and 600"),
+            (r#"{"version":1,"gates":[{"name":"a","eval":"x","timeout_secs":5}]}"#, "set where the check is defined"),
+            (r#"{"version":1,"hooks":{"run_start":[{"tool":"bash","command":"true"}]}}"#, "only tool hooks can"),
+            (r#"{"version":1,"hooks":{"before_tool":[{"command":"true","timeout_secs":601}]}}"#, "timeout between 1 and 600"),
+            (r#"{"version":1,"hooks":{"after_tool":[{"path":"src/[","command":"true"}]}}"#, "invalid path pattern"),
+            (r#"{"version":1,"hooks":{"sometimes":[]}}"#, "not valid"),
+        ] {
+            let error = format!("{:#}", parse(text).unwrap_err());
+            assert!(error.contains(problem), "{text}: {error}");
+        }
     }
 }

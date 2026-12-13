@@ -701,6 +701,11 @@ async fn show_run_event(event: RunEvent, format: OutputFormat, cancellation: Opt
                 else if kind == "tool_result" && value["ok"] == false { eprintln!("Tool failed: {}", value["output"]); }
                 else if kind == "instructions" { if let Some(line) = chimera_core::instructions::describe(&value) { eprintln!("{line}"); } }
                 else if kind == "policy" { eprintln!("{}", chimera_core::policy_file::describe_decision(&value)); }
+                else if kind == "hook" || kind == "gate" {
+                    // A refused "done" was already printed; keep the next answer on its own line.
+                    if kind == "gate" && value["passed"] == false { println!(); }
+                    if let Some(line) = chimera_core::gates::describe(&kind, &value) { eprintln!("\n{line}"); }
+                }
                 else if kind == "compaction" { if let Some(line) = chimera_core::compaction::describe(&value) { eprintln!("\n{line}"); } }
             }
         },
@@ -774,7 +779,7 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
     let config = AgentConfig { max_iterations: cfg.agent.max_iterations,
         temperature: Some(cfg.provider.temperature), max_tokens: Some(cfg.provider.max_tokens),
         project_instructions: cfg.agent.project_instructions,
-        context_window: cfg.provider.context_window(), compaction: cfg.agent.compaction.parse()?, ..Default::default() };
+        context_window: cfg.provider.context_window(), compaction: cfg.agent.compaction.parse()?, stop_on_tool_failure: cfg.agent.stop_on_tool_failure, ..Default::default() };
     let mut session = SavedSession::create(workspace_root(), &objective).await?;
     output(format, json!({"event":"session","id":session.id,"model":cfg.provider.model,"provider":provider.name()}),
         format!("Session {} · {} · {}",session.id,provider.name(),cfg.provider.model))?;
@@ -830,6 +835,7 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
     let message = match result.done_reason {
         DoneReason::FinalAnswer => format!("\nAnswer saved to session {}.", session.id),
         DoneReason::MaxIterations => "Work limit reached. The request is unfinished; progress was saved.".into(),
+        DoneReason::GateFailed => result.error.clone().unwrap_or_else(|| "The completion checks did not pass. The request is unfinished; progress was saved.".into()),
         DoneReason::Error => result.error.clone().unwrap_or_else(|| "Run failed; progress was saved.".into()),
     };
     output(format, json!({"event":"result","session":session.id,"success":success,"result":result}), &message)?;
@@ -980,14 +986,16 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
                 None => format!("No {POLICY_FILE} in this project."),
                 Some(loaded) => {
                     let allow=loaded.file.allow_rules().count();
-                    let state=if allow==0 {"no allow rules"} else if loaded.trusted {"allow rules in force"} else {"allow rules NOT in force until you run `chimera policy trust`"};
-                    let mut lines=vec![format!("{POLICY_FILE}: {} deny rule(s), {allow} allow rule(s); {state}.",loaded.file.deny_rules().count())];
+                    let commands=loaded.file.command_lines();
+                    let state=if !loaded.file.needs_trust() {"nothing that needs trust"} else if loaded.trusted {"trusted: allow rules, completion checks and hooks are in force"} else {"NOT trusted: allow rules, completion checks and hooks are not in force until you run `chimera policy trust`"};
+                    let mut lines=vec![format!("{POLICY_FILE}: {} deny rule(s), {allow} allow rule(s), {} completion check(s), {} hook(s); {state}.",loaded.file.deny_rules().count(),loaded.file.gates.len(),loaded.file.hooks.count())];
                     lines.extend(loaded.file.rules.iter().enumerate().map(|(index,rule)|format!("  {}. {}",index+1,rule.describe())));
+                    lines.extend(commands.iter().map(|line|format!("  - {line}")));
                     lines.join("\n")
                 }
             };
             output(format, json!({"saved":saved,"effective":now,"effective_read_only":effective.read_only,"writes_require_exact_approval":rules.as_ref().is_none_or(|loaded|!loaded.trusted || loaded.file.allow_rules().count()==0),"network":false,
-                "policy_file":rules.as_ref().map(|loaded|json!({"name":POLICY_FILE,"trusted":loaded.trusted,"rules":loaded.file.rules,"read_only":loaded.file.read_only,"review":loaded.file.review,"disabled_tools":loaded.file.disabled_tools}))}),
+                "policy_file":rules.as_ref().map(|loaded|json!({"name":POLICY_FILE,"trusted":loaded.trusted,"rules":loaded.file.rules,"gates":loaded.file.gates,"hooks":loaded.file.hooks,"read_only":loaded.file.read_only,"review":loaded.file.review,"disabled_tools":loaded.file.disabled_tools}))}),
                 format!("Read only: {}. Autonomy: {}. Disabled tools: {}. {}\n{file_text}",effective.read_only,now.autonomy,now.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", "),match now.autonomy.as_str() {
                     "edits"=>"File changes in the project run without asking; commands need exact approval unless a trusted allow rule covers them.",
                     "high"=>"File changes and sandboxed commands run without asking; deny rules still apply.",
@@ -1016,7 +1024,7 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
         }
         Command::Policy { cmd: PolicyCmd::Untrust } => {
             chimera_core::policy_file::revoke_trust(&workspace_root())?;
-            output(format, json!({"trusted":false}), "Allow rules are no longer in force. Deny rules and other limits still apply.")
+            output(format, json!({"trusted":false}), "Allow rules, completion checks and hooks are no longer in force. Deny rules and other limits still apply.")
         }
         Command::Policy { cmd: PolicyCmd::Trust } => {
             use chimera_core::policy_file::{self, POLICY_FILE};
@@ -1026,10 +1034,13 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
                 return output(format, json!({"trusted":true,"changed":false}), format!("{POLICY_FILE} is already trusted; nothing changed."));
             }
             let allow:Vec<String>=loaded.file.allow_rules().map(|(index,rule)|format!("  {}. {}",index+1,rule.describe())).collect();
-            anyhow::ensure!(!allow.is_empty(),"{POLICY_FILE} has no allow rules, so there is nothing to trust; its deny rules and limits already apply");
-            // Only a person at a terminal can put allow rules in force.
-            anyhow::ensure!(matches!(format,OutputFormat::Human) && std::io::stdin().is_terminal(),"trusting allow rules requires an interactive terminal so you can review them");
-            eprintln!("These actions would run without asking (commands still run inside the sandbox):\n{}\nTrust this version of {POLICY_FILE}? Any later change to the file withdraws it. Type yes or no:",allow.join("\n"));
+            let commands:Vec<String>=loaded.file.command_lines().into_iter().map(|line|format!("  - {line}")).collect();
+            anyhow::ensure!(loaded.file.needs_trust(),"{POLICY_FILE} has no allow rules, completion checks or hooks, so there is nothing to trust; its deny rules and limits already apply");
+            // Only a person at a terminal can put allow rules and commands in force.
+            anyhow::ensure!(matches!(format,OutputFormat::Human) && std::io::stdin().is_terminal(),"trusting a policy file requires an interactive terminal so you can review it");
+            if !allow.is_empty() {eprintln!("These actions would run without asking (commands still run inside the sandbox):\n{}",allow.join("\n"));}
+            if !commands.is_empty() {eprintln!("CHIMERA itself would run these commands, inside the sandbox, without asking:\n{}",commands.join("\n"));}
+            eprintln!("Trust this version of {POLICY_FILE}? Any later change to the file withdraws it. Type yes or no:");
             let line=tokio::select! {
                 result=read_prompt_line()=>result?,
                 _=tokio::signal::ctrl_c()=>anyhow::bail!("cancelled; nothing changed"),
@@ -1037,7 +1048,7 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
             };
             anyhow::ensure!(line.trim()=="yes","not trusted; nothing changed");
             policy_file::trust(&root,&loaded.text)?;
-            output(format, json!({"trusted":true,"changed":true,"allow_rules":allow.len()}), format!("Trusted. {} allow rule(s) are in force for this exact version of {POLICY_FILE}.",allow.len()))
+            output(format, json!({"trusted":true,"changed":true,"allow_rules":allow.len(),"completion_checks":loaded.file.gates.len(),"hooks":loaded.file.hooks.count()}), format!("Trusted. {} allow rule(s), {} completion check(s) and {} hook(s) are in force for this exact version of {POLICY_FILE}.",allow.len(),loaded.file.gates.len(),loaded.file.hooks.count()))
         }
         other => commands::execute(other, format, profile).await,
     }

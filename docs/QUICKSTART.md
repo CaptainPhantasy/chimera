@@ -4,7 +4,7 @@ Reviewed 14 October 2026.
 
 [README](../README.md) · [Commands](COMMANDS.md) · [Full manual](USER_MANUAL.md)
 
-Get the app open, connect a model, and do one small piece of work. This guide covers CHIMERA 0.1.0 on macOS.
+Get the app open, connect a model, and do one small piece of work. This guide covers CHIMERA on macOS and Linux. On Linux, install the `bubblewrap` package first; see the [manual](USER_MANUAL.md#linux).
 
 ## 1. Get the program
 

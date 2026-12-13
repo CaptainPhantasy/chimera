@@ -1,6 +1,9 @@
 pub mod process;
 pub use process::run_scoped_command;
 
+/// The project's policy file. A sandboxed command may read it, never change it.
+pub const POLICY_FILE: &str = "chimera-policy.json";
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -314,35 +317,7 @@ impl ShellManager for ProcessShellManager {
 mod process_tests {
     use super::*;
 
-    /// Without an operating-system sandbox no command may start at all.
-    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
-    async fn commands_fail_closed_without_an_os_sandbox() {
-        let dir = std::env::temp_dir().join(format!("chimera-shell-closed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let marker = dir.join("ran");
-        let error = process::run_scoped_command(
-            &dir,
-            &dir,
-            &format!("touch {}", marker.display()),
-            &std::collections::HashMap::new(),
-            5,
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("no command was started"));
-        assert!(!marker.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    // Runs a real command, which needs the operating-system sandbox. Only
-    // macOS has one today; the Linux sandbox is item 9 in
-    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
-    )]
     async fn spawn_exec_and_list() {
         let mgr = ProcessShellManager::new();
         let spec = ShellSpec {
@@ -391,13 +366,6 @@ mod process_tests {
     }
 
     #[tokio::test]
-    // Runs a real command, which needs the operating-system sandbox. Only
-    // macOS has one today; the Linux sandbox is item 9 in
-    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
-    )]
     async fn transcript_records_events() {
         let mgr = ProcessShellManager::new();
         let spec = ShellSpec {
@@ -443,7 +411,7 @@ mod lifecycle_tests {
         assert!(mgr.close(Uuid::new_v4()).await.is_err());
         assert!(mgr.destroy_worktree(fixture()).await.is_err());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn sandbox_denies_outside_files_private_files_environment_and_network() {
         let root = fixture();
@@ -456,7 +424,12 @@ mod lifecycle_tests {
         let command = format!("cat '{}'; cat .env; printf '%s' \"$CHIMERA_FAKE_SECRET\"", outside.display());
         let out = run_scoped_command(&root, &root, &command, &HashMap::new(), 5).await.unwrap();
         assert!(!out.stdout.contains("PRIVATE-"));
+        // macOS refuses the read; on Linux the outside file does not exist in
+        // the command's view and the secret file is an unreadable placeholder.
+        #[cfg(target_os = "macos")]
         assert!(out.stderr.contains("Operation not permitted"), "{}", out.stderr);
+        #[cfg(target_os = "linux")]
+        assert!(out.stderr.contains("No such file or directory") && out.stderr.contains("Permission denied"), "{}", out.stderr);
         let mut invalid_env = HashMap::new();
         invalid_env.insert("CHIMERA_FAKE_SECRET".into(), "secret".into());
         assert!(run_scoped_command(&root, &root, "true", &invalid_env, 1).await.is_err());
@@ -473,7 +446,117 @@ mod lifecycle_tests {
         assert_ne!(out.exit_code, 0);
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
-    #[cfg(target_os = "macos")]
+    /// The Linux sandbox is built from mounts, so each protection is checked
+    /// against a real command.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_sandbox_guards_project_records_and_honors_read_only() {
+        let root = fixture();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), "GIT-CONFIG").unwrap();
+        std::fs::create_dir_all(root.join(".chimera/sessions")).unwrap();
+        std::fs::write(root.join(".chimera/sessions/saved.json"), "PRIVATE-SESSION").unwrap();
+        std::fs::create_dir_all(root.join("app/deep")).unwrap();
+        std::fs::write(root.join("app/deep/.env.production"), "PRIVATE-NESTED").unwrap();
+        std::fs::create_dir(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".ssh/id_test"), "PRIVATE-KEY").unwrap();
+        std::fs::write(root.join("notes.txt"), "plain").unwrap();
+        let run = |command: &'static str, writable: bool| {
+            let root = root.clone();
+            async move { process::run_scoped_command_with_access(&root, &root, command, &HashMap::new(), 10, writable).await.unwrap() }
+        };
+
+        // Ordinary project files are readable and, when allowed, writable.
+        let out = run("cat notes.txt && printf changed > notes.txt && printf made > new.txt", true).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "changed");
+        assert_eq!(std::fs::read_to_string(root.join("new.txt")).unwrap(), "made");
+
+        // Secrets and CHIMERA's own records cannot be read or listed, at any depth.
+        let out = run("cat .chimera/sessions/saved.json; ls .chimera; cat app/deep/.env.production; cat .ssh/id_test; ls .ssh; true", true).await;
+        assert!(!out.stdout.contains("PRIVATE-") && !out.stdout.contains("saved.json") && !out.stdout.contains("id_test"), "{}", out.stdout);
+        // ...and cannot be replaced or written through.
+        let out = run("printf x > .chimera/sessions/saved.json; printf x > app/deep/.env.production; printf x > .ssh/new", true).await;
+        assert_ne!(out.exit_code, 0);
+        assert_eq!(std::fs::read_to_string(root.join(".chimera/sessions/saved.json")).unwrap(), "PRIVATE-SESSION");
+        assert_eq!(std::fs::read_to_string(root.join("app/deep/.env.production")).unwrap(), "PRIVATE-NESTED");
+        assert!(!root.join(".ssh/new").exists());
+
+        // Git settings stay readable but cannot be changed, so a command cannot plant a hook.
+        let out = run("cat .git/config && printf '#!/bin/sh' > .git/hooks/pre-commit", true).await;
+        assert!(out.stdout.contains("GIT-CONFIG"));
+        assert_ne!(out.exit_code, 0);
+        assert!(out.stderr.contains("Read-only file system"), "{}", out.stderr);
+        assert!(!root.join(".git/hooks/pre-commit").exists());
+
+        // Nothing outside the project is writable, and scratch space is private.
+        let out = run("printf x > /usr/chimera-probe; printf x > /chimera-probe; printf scratch > /tmp/scratch && cat /tmp/scratch", true).await;
+        assert!(out.stdout.contains("scratch"), "{}", out.stderr);
+        assert!(!std::path::Path::new("/usr/chimera-probe").exists() && !std::path::Path::new("/chimera-probe").exists());
+        assert!(!std::path::Path::new("/tmp/scratch").exists() || std::fs::read_to_string("/tmp/scratch").map(|text| text != "scratch").unwrap_or(true));
+
+        // The command runs in its own process tree and sees only its own processes.
+        let out = run("ls /proc | grep -c '^[0-9]'", true).await;
+        assert!(out.stdout.trim().parse::<u32>().unwrap() <= 6, "{}", out.stdout);
+
+        // Known limits of a sandbox built from mounts, documented in the manual:
+        // a new file with a protected name can be created, and ordinary
+        // project files can be deleted. This pins them so the manual stays true.
+        let out = run("printf x > .env.created && rm new.txt", true).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(root.join(".env.created").exists() && !root.join("new.txt").exists());
+
+        // Read-only mode: the project can be read and nothing at all can be written.
+        let out = run("cat notes.txt; printf x > notes.txt; printf x > fresh.txt; printf x > /tmp/fresh", false).await;
+        assert!(out.stdout.contains("changed"));
+        assert_ne!(out.exit_code, 0);
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "changed");
+        assert!(!root.join("fresh.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+    /// An installed Rust toolchain stays usable inside the Linux sandbox.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_sandbox_can_run_an_installed_rust_toolchain() {
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        if !home.join(".cargo/bin/cargo").is_file() {
+            eprintln!("skipped: no rustup toolchain under HOME on this machine");
+            return;
+        }
+        let root = fixture();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() { println!(\"built-in-sandbox\"); }\n").unwrap();
+        let out = run_scoped_command(&root, &root, "cargo run --offline --quiet", &HashMap::new(), 300).await.unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), "built-in-sandbox");
+        // The registry token, when one exists, is an unreadable placeholder.
+        let out = run_scoped_command(&root, &root, "cat \"$CARGO_HOME/credentials.toml\" \"$CARGO_HOME/credentials\" 2>/dev/null | wc -c", &HashMap::new(), 10).await.unwrap();
+        assert_eq!(out.stdout.trim(), "0");
+        let _ = std::fs::remove_dir_all(root);
+    }
+    /// A command runs under the project's rules and must not be able to rewrite them.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_command_can_read_but_not_change_the_policy_file() {
+        let root = fixture();
+        let rules = "{\"version\":1}";
+        std::fs::write(root.join(POLICY_FILE), rules).unwrap();
+        let out = run_scoped_command(&root, &root, &format!("cat {POLICY_FILE}"), &HashMap::new(), 5).await.unwrap();
+        assert_eq!(out.stdout, rules, "{}", out.stderr);
+        for command in [
+            format!("printf '{{}}' > {POLICY_FILE}"),
+            format!("printf more >> {POLICY_FILE}"),
+            format!("rm -f {POLICY_FILE}"),
+            format!("mv {POLICY_FILE} moved.json"),
+            format!("printf '{{}}' > replacement.json && mv replacement.json {POLICY_FILE}"),
+        ] {
+            let _ = run_scoped_command(&root, &root, &command, &HashMap::new(), 5).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join(POLICY_FILE)).unwrap(), rules, "after: {command}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn timeout_and_dropped_future_kill_child_groups() {
         let root = fixture();
@@ -490,7 +573,7 @@ mod lifecycle_tests {
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         assert!(!root.join("cancelled").exists());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn output_is_bounded_while_captured() {
         let root = fixture();
@@ -501,7 +584,7 @@ mod lifecycle_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod close_and_cleanup_tests {
     use super::*;
     fn fixture() -> PathBuf {

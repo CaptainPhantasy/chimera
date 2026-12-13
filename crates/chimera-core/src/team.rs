@@ -639,6 +639,7 @@ impl TeamRegistry {
                     r.final_answer,
                     Some("iteration limit reached".into()),
                 ),
+                DoneReason::GateFailed => (TeamStatus::Unfinished, r.final_answer, r.error),
                 DoneReason::Error => (TeamStatus::Failed, r.final_answer, r.error),
             },
             Err(e) => (
@@ -893,6 +894,10 @@ impl ToolRouter for ScopedRouter {
         let (_, m) = self.check(call)?;
         Ok(m.approval_mode == ApprovalMode::EveryAction
             || self.tools.approval_required(call).await?)
+    }
+    async fn requires_person(&self, call: &ToolCall) -> Result<bool> {
+        let (_, m) = self.check(call)?;
+        Ok(m.approval_mode == ApprovalMode::EveryAction)
     }
     async fn approve_once(&self, call: &ToolCall) -> Result<()> {
         self.check(call)?;

@@ -182,6 +182,30 @@ impl SessionState {
     }
 }
 
+/// A `messages` event holds the whole conversation as it stood at that moment.
+fn is_conversation_snapshot(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::Custom { key, .. } if key == "messages")
+}
+
+/// Remove the conversation snapshots a new one replaces. Every step of a
+/// request saves the whole conversation, and only the latest is ever read, so
+/// keeping them all made the record grow with the square of the work done and
+/// reach its size limit after a few dozen tool calls. Snapshots saved before
+/// the most recent checkpoint restore are kept: they are that restore's audit
+/// trail. Each checkpoint file also keeps the snapshot of its own moment.
+fn drop_superseded_snapshots(events: &mut Vec<SessionEvent>) {
+    let keep_through = events
+        .iter()
+        .rposition(|event| matches!(event, SessionEvent::Custom { key, .. } if key == "checkpoint_restored"))
+        .map_or(0, |index| index + 1);
+    let mut index = 0;
+    events.retain(|event| {
+        let keep = index < keep_through || !is_conversation_snapshot(event);
+        index += 1;
+        keep
+    });
+}
+
 /// Versioned, private, recoverable session records. Each writer takes an OS file
 /// lock; the lock is automatically released after a crash. Old flat JSON loads.
 /// Exclusive ownership of one live runner; released on drop or process exit.
@@ -291,6 +315,9 @@ impl FileSessionStore {
     pub fn append_event_sync(&self, id: SessionId, event: SessionEvent) -> anyhow::Result<()> {
         let _lock = self.lock()?;
         let mut state = self.read_state(id)?;
+        if is_conversation_snapshot(&event) {
+            drop_superseded_snapshots(&mut state.events);
+        }
         state.events.push(event);
         self.write_state(&state)
     }
@@ -1576,6 +1603,76 @@ mod file_tests {
         assert!(!store.load(id).await.unwrap().active);
         store.reopen(id).await.unwrap();
         assert!(store.load(id).await.unwrap().active);
+    }
+
+    /// The record must not grow with every saved step of a long request.
+    #[tokio::test]
+    async fn a_new_conversation_snapshot_replaces_the_one_before_it() {
+        let root = unique_root();
+        let store = FileSessionStore::new(&root);
+        let id = store.create(sample_meta()).await.unwrap();
+        let snapshot = |text: &str| SessionEvent::Custom {
+            key: "messages".into(),
+            payload: serde_json::json!([text]),
+        };
+        let other = |key: &str| SessionEvent::Custom {
+            key: key.into(),
+            payload: serde_json::json!({}),
+        };
+        let snapshots = |state: &SessionState| -> Vec<String> {
+            state
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Custom { key, payload } if key == "messages" => {
+                        Some(payload[0].as_str().unwrap().to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        store.append_event(id, other("run_started")).await.unwrap();
+        for step in ["one", "two", "three"] {
+            store.append_event(id, snapshot(step)).await.unwrap();
+            store
+                .append_event(
+                    id,
+                    SessionEvent::ToolCalled {
+                        tool: "read_file".into(),
+                        args: serde_json::json!({"step": step}),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let state = store.load(id).await.unwrap();
+        assert_eq!(snapshots(&state), ["three"]);
+        // Every other event is kept, in order.
+        assert_eq!(
+            state
+                .events
+                .iter()
+                .filter(|event| matches!(event, SessionEvent::ToolCalled { .. }))
+                .count(),
+            3
+        );
+
+        // A checkpoint keeps the snapshot of its own moment in its own file...
+        let checkpoint = store.snapshot(id).await.unwrap();
+        store.append_event(id, snapshot("four")).await.unwrap();
+        assert_eq!(snapshots(&store.load(id).await.unwrap()), ["four"]);
+        // ...so restoring it brings that conversation back, and the snapshot it
+        // replaced stays in the record as the restore's audit trail.
+        let restored = store.restore_checkpoint(id, checkpoint, &[]).await.unwrap();
+        assert!(serde_json::to_string(&restored.effective_events().unwrap())
+            .unwrap()
+            .contains("three"));
+        store.append_event(id, snapshot("five")).await.unwrap();
+        store.append_event(id, snapshot("six")).await.unwrap();
+        let state = store.load(id).await.unwrap();
+        assert_eq!(snapshots(&state), ["four", "six"]);
+        let effective = serde_json::to_string(&state.effective_events().unwrap()).unwrap();
+        assert!(effective.contains("six") && !effective.contains("four"));
     }
 
     #[tokio::test]

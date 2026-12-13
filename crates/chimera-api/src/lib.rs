@@ -13,6 +13,7 @@ mod tests {
 
     #[test]
     fn version_returns_package_version() {
-        assert_eq!(version(), "0.1.0");
+        assert_eq!(version(), env!("CARGO_PKG_VERSION"));
+        assert!(version().starts_with("0.1.0"));
     }
 }

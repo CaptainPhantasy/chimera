@@ -29,6 +29,10 @@ const CONTROLS: &[(&str, &str)] = &[
     ),
     ("/rewind", "restore files edited by earlier turns"),
     ("/permissions", "review and change project permissions"),
+    (
+        "/auto [LEVEL]",
+        "run edits (edits) or edits and commands (high) unasked",
+    ),
     ("/memory /remember", "browse, edit or save project facts"),
     ("/skills [NAME]", "list, capture or run saved procedures"),
     ("/mcp", "external tool connections for chat"),
@@ -49,7 +53,10 @@ const CONTROLS: &[(&str, &str)] = &[
         "/load-older /latest",
         "older transcript pages or live output",
     ),
-    ("/context N", "set known model capacity for this chat"),
+    (
+        "/context N",
+        "show the context limit in use, or set it for this chat",
+    ),
     ("/queue", "inspect, edit or resume queued follow-ups"),
     (
         "Ctrl+A/E/K/U/W",

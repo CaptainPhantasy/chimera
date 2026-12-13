@@ -263,3 +263,16 @@ fn ux_20_context_budget_shows_estimated_usage_and_the_known_limit() {
     let unknown = text(&tui);
     assert!(known.contains("ctx ~2500/10000") && unknown.contains("ctx ~2500/?"), "PASS only when estimated used/known capacity is visible and an unknown capacity is explicitly marked unknown");
 }
+
+/// WHAT: a limit the model service reported is shown when the developer set none, and a chat setting wins over it.
+/// WHY: the limit comes from the model in use, so the status bar should not say "unknown" once it is known.
+#[test]
+fn ux_20b_context_budget_shows_the_limit_the_model_service_reported() {
+    let mut tui = screen();
+    tui.status.context_tokens = 2500;
+    tui.status.detected_window = Some(32000);
+    let reported = text(&tui);
+    tui.status.context_window = Some(10000);
+    let chosen = text(&tui);
+    assert!(reported.contains("ctx ~2500/32000") && chosen.contains("ctx ~2500/10000"), "PASS only when the reported limit is visible and the developer's own setting takes precedence");
+}

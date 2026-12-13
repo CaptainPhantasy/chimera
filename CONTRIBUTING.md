@@ -21,6 +21,12 @@ Making changes
 3. Run `cargo test --workspace` and fix failures.
 4. Create a concise PR describing the motivation and test plan.
 
+Releasing
+1. Set the version in `Cargo.toml` (`[workspace.package]`), run `cargo build` so `Cargo.lock` follows, and move the changelog's "Unreleased" entries under a heading for that version, for example `## [0.2.0] - 2027-01-15`.
+2. Merge that change to `main` and wait for CI to pass.
+3. Tag the merge commit with `v` plus the same version and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+4. The Release workflow checks that the tag matches the version, runs every test, builds and packages the program, installs from the package once, and publishes the GitHub release with `SHA256SUMS`. A version with a hyphen, such as `0.1.0-beta`, is published as a pre-release.
+
 Reporting bugs
 - Open an issue with: reproduction steps, platform, Rust version, and a small repro if possible.
 

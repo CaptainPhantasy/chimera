@@ -247,7 +247,8 @@ def main():
                 if not starts or not results or not outcomes:
                     continue
                 result = results[-1]
-                messages = [m for m in result.get('messages', [])
+                saved = [e['payload'] for e in events if e.get('key') == 'messages']
+                messages = [m for m in (saved[-1] if saved else [])
                             if m.get('role') in ('user', 'assistant')]
                 if (not data['active'] and starts[-1].get('objective') == prompt
                         and outcomes[-1].get('outcome') == 'completed'

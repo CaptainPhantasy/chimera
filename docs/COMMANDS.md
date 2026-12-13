@@ -1,10 +1,10 @@
 # CHIMERA user commands sheet
 
-Reviewed 14 October 2026.
+Reviewed 14 October 2026. Chat commands updated 13 December 2026.
 
 [README](../README.md) · [Quick start](QUICKSTART.md) · [User manual](USER_MANUAL.md)
 
-For CHIMERA 0.1.0. Run terminal commands from your project folder. `chimera` means the installed program or its full path. Replace uppercase names such as `SESSION_ID` with real values shown by the app. Quoted text is your request.
+For CHIMERA 0.1.0-beta. Run terminal commands from your project folder. `chimera` means the installed program or its full path. Replace uppercase names such as `SESSION_ID` with real values shown by the app. Quoted text is your request.
 
 ## The everyday set
 
@@ -19,6 +19,7 @@ For CHIMERA 0.1.0. Run terminal commands from your project folder. `chimera` mea
 | `chimera tui "request"` | Open chat with a starting request. |
 | `chimera run "request"` | Run a request in the ordinary terminal. |
 | `chimera run -i "request"` | Run a request in chat; `-i` means `--interactive`. |
+| `chimera run --unattended --policy FILE "request"` | Run with nobody watching: never ask, use FILE's rules, checks and hooks for this run. Exit 0 done, 2 unfinished, 1 error. See [unattended runs](USER_MANUAL.md#unattended-runs). |
 | `chimera plan "request"` | Read and plan; reject file changes and shell commands. |
 
 ## Inside chat
@@ -47,7 +48,9 @@ Plain text sends a request in the selected mode. Text sent while a request is ru
 | `/approve` | Reopen the review panel for the waiting action. The panel shows the exact change; refusing is selected by default. |
 | `/deny` | Reject the waiting action. |
 | `/diff` | Review staged, unstaged and untracked project changes. Read-only; protected files are left out. |
-| `/permissions` | See and change autonomy, project read-only, disabled tools and pending approvals in one place. Allowing more asks you to confirm. |
+| `/permissions` | See and change autonomy, project read-only, disabled tools and pending approvals in one place, and review and trust the rules, completion checks and hooks in `chimera-policy.json`. Allowing more asks you to confirm. |
+| `/auto` | Show how much runs without asking. |
+| `/auto LEVEL` | Set it: `medium` asks for changes and commands, `edits` lets file changes run, `high` also lets sandboxed commands run. |
 | `/rewind` | List the automatic snapshots of files edited by earlier turns, preview a restore, and restore after you confirm. |
 
 ### Conversations and history
@@ -60,9 +63,9 @@ Plain text sends a request in the selected mode. Text sent while a request is ru
 | `/load-older` | Load earlier saved messages of this conversation. |
 | `/latest` | Leave the earlier-output view and return to the live conversation. |
 | `/tools-view` | Pick any tool result on the current page to inspect. |
-| `/context` | Show the approximate context use of the next request. |
-| `/context N` | Tell CHIMERA your model's context limit in tokens. It is never guessed from a model name. |
-| `/context unknown` | Clear the saved limit for this chat. |
+| `/context` | Show the context limit in use, where it came from, and the approximate size of the next request. |
+| `/context N` | Set your model's context limit in tokens for this chat. Without it, CHIMERA uses the size saved for the model in settings, then what the model service reports. It is never guessed from a model name. |
+| `/context unknown` | Clear the limit you set for this chat. |
 | `/clear` | Clear the displayed messages; keep the saved conversation and its context. |
 
 ### Models and connections
@@ -147,9 +150,15 @@ chimera policy show
 chimera policy edit
 chimera policy set read-only
 chimera policy set supervised
+chimera policy trust
+chimera policy untrust
+chimera policy check bash --command "cargo test --workspace"
+chimera policy check edit_file --path src/lib.rs
 chimera autonomy set none
 chimera autonomy set low
 chimera autonomy set medium
+chimera autonomy set edits
+chimera autonomy set high
 chimera leash all
 chimera approve list
 chimera approve next
@@ -163,7 +172,7 @@ chimera tool disable bash
 chimera tool enable bash
 ```
 
-`policy edit` prints the policy-file path and guidance; it does not open an editor. `none` stops agent tools, `low` reviews every tool action, and `medium` reviews changes and commands. `leash all` selects review of every action. Health checks show registration, not a successful real call. Generic tool tests support `glob`, `grep`, and `git_status` only. `approve plan` is deliberately unavailable; approve exact actions instead.
+`policy show` includes the rules, completion checks and hooks in the project's `chimera-policy.json`. `policy trust` shows that file's allow rules and every command its completion checks and hooks would run, and puts them in force after you type `yes`; it needs a terminal. `policy untrust` withdraws them. `policy check` says what the rules decide for one action without running it. See [the policy file](USER_MANUAL.md#the-policy-file). `policy edit` prints the saved-settings path and guidance; it does not open an editor. `none` stops agent tools, `low` reviews every tool action, and `medium` reviews changes and commands. `edits` lets file changes in the project run without asking, and `high` also lets sandboxed commands run; deny rules still apply. `leash all` selects review of every action. Health checks show registration, not a successful real call. Generic tool tests support `glob`, `grep`, and `git_status` only. `approve plan` is deliberately unavailable; approve exact actions instead.
 
 ## Specialists and saved command environments
 

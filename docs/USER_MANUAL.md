@@ -1,10 +1,10 @@
 # CHIMERA user manual
 
-Reviewed 14 October 2026.
+Reviewed 14 October 2026. Updated 13 December 2026.
 
 [README](../README.md) · [Quick start](QUICKSTART.md) · [Commands sheet](COMMANDS.md)
 
-CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes version 0.1.0 and its macOS execution path.
+CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes the build after 0.1.0-beta, on macOS and Linux.
 
 ## Contents
 
@@ -44,6 +44,22 @@ Replace the example project path. Settings normally live in `~/.chimera/config.j
 
 An interactive screen can remain open while you fix missing settings. `/connect` (also `/setup` or F2) opens guided provider setup; `/reload` reads saved settings again. Ordinary `run` and `plan` commands require valid model settings before starting work.
 
+### Linux
+
+Install Bubblewrap before you use CHIMERA on Linux, for example `sudo apt install bubblewrap` on Debian and Ubuntu. CHIMERA runs every shell command inside it. If Bubblewrap is missing, or the system will not let it create a sandbox, no command is started and the message says which of the two happened. Some systems block the unprivileged user namespaces Bubblewrap needs; the project's own Linux tests run on Ubuntu with `kernel.apparmor_restrict_unprivileged_userns` set to `0`.
+
+A sandboxed command on Linux sees only the system's program folders (read-only), your project, and an installed Rust toolchain. It has no network, cannot see other processes, and gets none of your environment. In PLAN mode and read-only command environments the project is mounted read-only and nothing is writable.
+
+The same names are protected as on macOS. `.env`, `.env.*`, `.ssh`, `.aws`, `.codex`, `.supercache` and `.chimera` are replaced by unreadable placeholders at any depth, and `.git` and `.agents` cannot be written. Three things differ from macOS:
+
+- Protection covers the files and folders that exist when the command starts. A command can create a new file with a protected name, for example a new `.env`; on macOS that is refused.
+- An approved command can delete or rename ordinary project files. On macOS the sandbox refuses deletion.
+- A project with more than one million files is refused, because every entry is checked for protected names before each command.
+
+A protected name that is a link to somewhere else inside the project, for example `.env` linking to `config/values`, stops every command with a message, because the sandbox cannot protect the file it leads to. Remove or replace the link. A link that leads outside the project is covered by the placeholder as usual. In a linked Git worktree the main repository's Git folders are mounted read-only, so `git status` and `git diff` work.
+
+Two empty placeholders are kept in `~/.chimera/sandbox/`. Release archives are built for macOS only, so build from source on Linux.
+
 ### Installing a local release package
 
 If you have a CHIMERA package containing `release.json`, `SHA256SUMS`, and `install.py`, use its bundled installer. From the unpacked package folder:
@@ -74,10 +90,13 @@ This example is for a service on your own computer:
     "max_tokens": 8192,
     "request_timeout_secs": 120,
     "idle_timeout_secs": 30,
-    "max_response_bytes": 8388608
+    "max_response_bytes": 8388608,
+    "context_windows": { "YOUR_LOADED_MODEL": 32768 }
   },
   "agent": {
-    "max_iterations": 40
+    "max_iterations": 40,
+    "project_instructions": true,
+    "compaction": "auto"
   }
 }
 ```
@@ -95,7 +114,10 @@ Use the service's actual address and model name. CHIMERA adds `/chat/completions
 | `request_timeout_secs` | Total time allowed for one model request. |
 | `idle_timeout_secs` | Allowed wait between response pieces. |
 | `max_response_bytes` | Maximum response size CHIMERA accepts. |
+| `context_windows` | Optional. Context size in tokens for a model, by its exact name. Only needed when the model's service does not report one. See [Context limit and compaction](#context-limit-and-compaction). |
 | `agent.max_iterations` | Maximum model/tool steps for a request. |
+| `agent.project_instructions` | Send the project's `AGENTS.md` and `CHIMERA.md` with each request. On unless set to `false`. |
+| `agent.compaction` | How a long conversation is kept inside the model's limit: `auto`, `trim` or `off`. |
 
 Settings are JSON: use double quotes and no trailing commas. Unknown fields and invalid explicit settings produce errors rather than silently switching services.
 
@@ -116,6 +138,9 @@ CHIMERA reads its defaults, overlays the selected file, then overlays `CHIMERA_*
 | `CHIMERA_IDLE_TIMEOUT_SECS` | Response idle timeout. |
 | `CHIMERA_MAX_RESPONSE_BYTES` | Response size limit. |
 | `CHIMERA_MAX_ITERATIONS` | Work step limit. |
+| `CHIMERA_CONTEXT_WINDOW` | Context size in tokens for the model in use. |
+| `CHIMERA_COMPACTION` | `auto`, `trim` or `off`. |
+| `CHIMERA_STOP_ON_TOOL_FAILURE` | `true` ends a request at the first failed tool call. |
 
 To choose a separate file for one launch:
 
@@ -124,6 +149,20 @@ CHIMERA_CONFIG=/absolute/path/to/config.json chimera tui
 ```
 
 After editing the file, finish or cancel active work and use `/reload`. Changes to environment values require restarting the app. `/model NAME` changes the current chat's choice; `/models` lists a saved service's models and saves the one you choose as a lasting default. When `CHIMERA_MODEL` or another environment value is set, it keeps winning in that session and the screen says so. Reloading returns to the configured settings.
+
+### Project instructions
+
+Put your project's working guidance for coding agents in an `AGENTS.md` file in the project folder: how to build and test, conventions to follow, folders to leave alone. CHIMERA sends it to the model with every request, so an edit applies to your next request without a restart. A `CHIMERA.md` file in the same folder is sent after it, for anything specific to CHIMERA.
+
+When a request loads a file, chat and the ordinary terminal say so once, for example “Project instructions loaded: AGENTS.md (1.2 KiB).” Each saved run records which files it loaded and their sizes, not their text.
+
+- Only the two files in the project folder are read. Files in subfolders and your home folder are not.
+- Together they may use 32 KiB. A longer file is cut there and the message says so.
+- A file that links outside the project, or is not a regular file, is not read; the message names it and the reason.
+- The text is guidance for the model. It cannot approve an action or change your permission settings; those are enforced separately.
+- The text goes to your model service with the request, like the rest of the conversation. Keep secrets out of it.
+
+Set `agent.project_instructions` to `false` in the settings file to turn this off.
 
 ### Check a connection
 
@@ -160,13 +199,45 @@ Text you send while a request is running is queued and runs afterwards in the mo
 
 `/search TEXT` or Ctrl+F finds literal text in the current and archived screen output. `/load-older` loads earlier saved messages of the conversation, and `/latest` returns to the live view. `/tools-view` lets you pick any tool result on the page to inspect.
 
-### Context limit
+### Context limit and compaction
 
-A conversation can hold at most 4 MiB of saved text or 4,096 messages; a request that would pass that limit stops with an error, and nothing is summarized. `/context` shows an approximate size for the next request. `/context N` records your model's limit in tokens so the status bar can show headroom; CHIMERA does not guess the limit from a model name. The figure is an estimate from text size, not a tokenizer count. Use `/new` when a conversation is close to its limit.
+Every model can read only so much text at once: its context window. A long request used to stop with an error when the conversation got too big. Now CHIMERA keeps the conversation inside the limit itself and tells you each time it does.
+
+**Where the limit comes from.** It comes from the model you are using, in this order:
+
+1. What you set: `/context N` for this chat, or `provider.context_windows` in settings for a model by name, or `CHIMERA_CONTEXT_WINDOW` for the model in use.
+2. What the model's service reports. At the start of a request CHIMERA asks the service for its model list and uses the size given for your exact model. OpenRouter, Groq, Together, Mistral, vLLM, llama.cpp and LM Studio's own API report one. OpenAI's and Ollama's OpenAI-compatible lists do not.
+3. What the service says when it refuses. If a request is refused as too long, CHIMERA reads the limit from the refusal, compacts, and sends the request once more.
+4. If none of these gives a number, only CHIMERA's own storage limit applies: 4 MiB of conversation or 4,096 messages.
+
+CHIMERA never guesses a limit from a model's name. The size of the reply (`max_tokens`) and a small margin are kept free. Sizes are estimated from the length of the text and corrected by the service's own token counts when it sends them, so the figure in the status bar is an estimate.
+
+**What compaction does.** When the conversation is near the limit, CHIMERA works in two stages:
+
+1. **Shorten.** Old tool output, then old large tool inputs, are replaced by a one-line note saying how big they were. This needs no model and always gives the same result for the same conversation. The full text of every tool call and result stays in the session record.
+2. **Summarize.** If that is not enough, the oldest part of the conversation is replaced by a summary that the model writes in a separate request with no tools. Your most recent request in that part is kept word for word. Before the summary replaces anything, CHIMERA saves a restore point holding the full conversation; `/rewind` or `chimera rollback` returns to it.
+
+The newest messages are left alone unless they are over the limit by themselves. A single tool result that is too big for the context is shortened when it arrives, keeping its start and end; the session record keeps all of it.
+
+Each step appears in chat and in the ordinary terminal, for example `Context compacted: shortened 12 old tool results (310 KB to 96 KB).`, and is written to the session record as a `compaction` entry with the sizes before and after, the reason, the limit in use and, for a summary, the summary text and the restore point.
+
+**Settings.** `agent.compaction` (or `CHIMERA_COMPACTION`) chooses how far CHIMERA may go:
+
+| Value | Meaning |
+| --- | --- |
+| `auto` | Shorten, then summarize if needed. The default. |
+| `trim` | Shorten only. No model-written summary; the request stops if shortening is not enough. Choose this when every run must be repeatable from its record. |
+| `off` | Never change the conversation. A request stops with an error at the limit. |
+
+A summary is written by the model, so two runs can produce different summaries. That is why it is logged in full and why `trim` exists.
+
+**What can still stop a long request.** If the summary request fails, the request stops with that error and the conversation is unchanged. If the newest message alone is larger than the model's limit, the service will refuse it. A session's record is limited to 32 MiB; it holds every tool result once, so a session with a very large amount of tool output eventually reaches that limit and needs `/new`.
+
+`/context` shows the limit in use, where it came from, and the approximate size of the next request. `/context unknown` clears the size you set for this chat.
 
 ## Approvals and permissions
 
-Ordinary execution reviews each file change and shell command. In chat, a waiting action opens a review panel that shows the exact change as a before-and-after patch, or the exact command. Refusing is selected by default; Tab selects a decision and Enter confirms it. Escape leaves the action waiting, `/approve` reopens the panel, and `/deny` rejects the action. Lines that look like credentials are masked in the preview only. In the ordinary terminal, read the tool name, file, command, and arguments, then type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
+At the starting level, ordinary execution reviews each file change and shell command; [the level you choose](#how-much-runs-without-asking) can let them run without asking. In chat, a waiting action opens a review panel that shows the exact change as a before-and-after patch, or the exact command. Refusing is selected by default; Tab selects a decision and Enter confirms it. Escape leaves the action waiting, `/approve` reopens the panel, and `/deny` rejects the action. Lines that look like credentials are masked in the preview only. In the ordinary terminal, read the tool name, file, command, and arguments, then type `yes` or `no` at the review prompt. Approval applies once to those exact arguments and expires after five minutes.
 
 `/diff` shows the project's staged, unstaged and untracked changes at any time. It is read-only and leaves protected files out.
 
@@ -182,13 +253,170 @@ Replace `ACTION_ID` with a pending identifier. `approve next` opens review of th
 
 `policy set read-only` saves a project restriction on changes and commands. `policy set supervised` returns to normal review. `--profile read-only` restricts one invocation. Selecting supervised mode does not cancel an existing saved read-only restriction.
 
-`autonomy set none` stops agent tools. `low` asks before every tool; `medium` asks before changes and commands. Higher automatic permissions are unavailable. `leash all` selects review of every action. A disabled tool remains disabled until explicitly enabled.
+### How much runs without asking
 
-In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools and pending approvals in one panel, and changes them through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
+Pick the level that fits the work. Set it with `chimera autonomy set LEVEL`, with `/auto LEVEL` in chat, or in `/permissions`. It is saved for the project.
+
+| Level | What happens |
+| --- | --- |
+| `none` | All tools are stopped. Requests answer with words only. |
+| `low` | Every tool call asks, including reads. |
+| `medium` | File changes and commands ask. Reads run on their own. This is the starting level. |
+| `edits` | File changes in the project run without asking. Commands still ask. |
+| `high` | File changes and shell commands run without asking. |
+
+At `edits` and `high` these protections stay in force:
+
+- File tools cannot leave the project or touch protected files, and each editing turn still leaves a snapshot for `/rewind`.
+- Every command still runs in the operating-system sandbox: no network, no access outside the project, none of your environment.
+- Deny rules in the policy file always win, and the agent cannot change that file.
+- A read-only project, PLAN mode and disabled tools still refuse.
+- Anything that reaches outside the project still asks every time: external tool servers, browser and device sessions, notifications, and command environments.
+- Each action that ran without asking is recorded in the saved conversation.
+
+On Linux an approved or automatic command can delete project files; see [Linux](#linux). Use `medium`, or a deny rule such as `rm *`, if that matters for your project. `leash all` returns to `low`. A disabled tool remains disabled until explicitly enabled.
+
+In chat, `/permissions` shows the autonomy level, the project read-only setting, disabled tools, pending approvals and the policy file's rules in one panel, and changes the saved settings through the same saved policy. Narrowing access applies at once. Allowing more asks you to confirm first.
 
 Files read before an edit are checked for intervening changes. Original file contents are preserved for recovery. Tools have project and private-data boundaries; an approval does not grant unrestricted access to the machine or network.
 
+### The policy file
+
+Keep rules for the agent in a `chimera-policy.json` file in your project folder, next to your code. Deny rules stop an action before anyone is asked. Allow rules let a named action run without a prompt.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"effect": "deny", "tool": "bash", "command": "git push *", "reason": "pushes are done by hand"},
+    {"effect": "deny", "tool": "*_file", "path": "migrations/**"},
+    {"effect": "allow", "tool": "bash", "command": "cargo test *"},
+    {"effect": "allow", "tool": "edit_file", "path": "src/**"}
+  ]
+}
+```
+
+Each rule names a `tool` and may add a `path` or a `command`. `reason` is shown when the rule decides. A rule with neither applies to every call of that tool. `*` in a tool name or command matches any run of characters. Paths are relative to the project: `*` stays inside one folder and `**` crosses folders. A command pattern that ends in a space and `*`, such as `cargo test *`, also matches the command with no arguments.
+
+How rules are applied:
+
+- **Deny wins.** A deny rule applies as soon as the file exists, and nothing overrides it. It is checked again just before the action runs, so a rule added while an approval was waiting still applies.
+- **Path patterns in deny rules ignore letter case**, so `secrets/**` also covers `Secrets/key`. Allow rules match case exactly.
+- **Allow rules need your trust.** They do nothing until you review them and trust that exact version of the file: run `chimera policy trust` in a terminal, or choose the policy file row in `/permissions`. The same trust covers [completion checks](#completion-checks) and [hooks](#hooks), and the review lists every command CHIMERA would run. Any later change to the file, even one character, withdraws the trust until you review it again. A cloned or pulled project therefore cannot grant itself anything.
+- **Everything else is reviewed as before.**
+- **An allow rule matches one plain command only.** A command that contains `;`, `&`, `|`, `<`, `>`, `$`, backticks, brackets, wildcards or a line break is always reviewed, so `cargo test; rm -rf src` is not covered by `cargo test *`.
+- **An allow rule trusts the program with any arguments you allow.** Allowed commands still run inside the sandbox, with no network.
+- **Deny rules for commands are a guard-rail.** They match the whole command and each part of a chain such as `a && b`, but a command can be written in ways a pattern does not catch. Review and the sandbox remain the enforcement.
+- **The agent cannot change the file.** The file tools refuse to write it, and the sandbox makes it read-only for commands.
+- **A file that cannot be read as rules stops requests** with a message, so a typing mistake never silently removes your deny rules. Terminal commands that stop or narrow the agent, such as `chimera autonomy set none` and `chimera deny`, still work while the file is broken.
+
+The file can also tighten the saved settings. `"read_only": true` denies changes and commands, `"review": "everything"` asks before every tool call, and `"disabled_tools": ["bash"]` turns tools off. These only narrow, so they apply without trust.
+
+### Completion checks
+
+A completion check is a command that must pass before a request that changed something may report that it is done. List them under `gates` in the policy file:
+
+```json
+{
+  "version": 1,
+  "gates": [
+    {"name": "tests", "command": "cargo test --workspace", "timeout_secs": 600},
+    {"name": "lint", "eval": "lint-clean"}
+  ]
+}
+```
+
+A gate has a `name` and either a `command` or `eval`, the name of a check saved with `chimera eval define`. `timeout_secs` is optional (1 to 600; 300 if left out).
+
+What happens:
+
+- When the model says it is finished, CHIMERA runs every check itself, inside the same sandbox as other commands. The model cannot skip them or answer for them.
+- If a check fails, the model is shown the check's name, command, exit code and the end of its output, and is told to fix the cause. It gets three tries.
+- If the checks still fail, or cannot be run, the request ends as **unfinished**, not completed. Your work is saved, and `chimera run` exits with an error.
+- A request that changed nothing (no file change and no command ran) is not checked.
+- Each run of the checks is recorded in the saved conversation and listed by `chimera eval list` with other check results.
+- Checks run only when you have trusted the file, like allow rules. If the file lists checks and is not trusted, a request that changes something ends unfinished and says so; run `chimera policy trust`.
+
+Checks run in the sandbox, so they have no network. A test suite that downloads things needs its dependencies already in place.
+
+### Hooks
+
+A hook is a command CHIMERA runs at a fixed point. A hook can stop something; it can never allow something.
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "before_tool": [{"tool": "write_file", "path": "migrations/**", "command": "./scripts/check-migration.sh"}],
+    "after_tool":  [{"tool": "*_file", "path": "src/**", "command": "cargo fmt --check"}],
+    "run_start":   [{"command": "git diff --quiet"}],
+    "run_end":     [{"command": "./scripts/notify.sh"}]
+  }
+}
+```
+
+| Hook | When it runs | If the command fails |
+| --- | --- | --- |
+| `before_tool` | Before a matching tool call, before you are asked about it. | The call is blocked. The model is shown the command's output as the reason. |
+| `after_tool` | After a matching tool call. | The action stays done. The command's output is added to the result the model sees. |
+| `run_start` | Before a request, before the model is asked anything. | The request does not start. |
+| `run_end` | After a request ends as completed, unfinished or failed. Not after you cancel. | Recorded only. It cannot change the outcome. |
+
+Tool hooks may name a `tool` (`*` matches any run of characters) and a `path` pattern; with neither, the hook covers every tool call. `timeout_secs` is optional (1 to 600; 60 if left out). A command that fails means a non-zero exit code or a timeout.
+
+Hook commands receive these shell variables:
+
+| Variable | Set for | Value |
+| --- | --- | --- |
+| `CHIMERA_TOOL` | Tool hooks | The tool name, such as `write_file`. |
+| `CHIMERA_TARGET` | Tool hooks | The call's path, or its command for the shell tool. Empty otherwise. |
+| `CHIMERA_OUTCOME` | `run_end` | `completed`, `unfinished` or `failed`. |
+
+Hooks run only when you have trusted the file. Until then:
+
+- A tool call covered by a `before_tool` hook is refused, with a message naming `chimera policy trust`. A guard is never skipped silently.
+- Other hooks do not run, and the request says so once.
+
+Hooks run through the sandboxed shell tool. Where that tool is unavailable (PLAN mode, a read-only project, or the shell tool disabled), a tool call covered by a `before_tool` hook is refused, because its guard cannot run; other hooks do not run and the request says so once. Cancelling a request also stops a running `run_start` or `run_end` hook. Every hook that runs is recorded in the saved conversation with its exit code and output. Hooks that pass are not announced on screen; failures are.
+
+### When a tool call fails
+
+A failed tool call does not end the request. The model is shown the failure and can correct it, for example by reading a file again after an edit did not apply. Other calls the model asked for in the same step are not run until it has seen the failure. Five failed calls in a row end the request.
+
+Three things still end a request at once: you answer **no** to an approval, a tool result is too large to keep, or the conversation is full. To end a request at the first failed tool call, as earlier versions did, set `"stop_on_tool_failure": true` under `agent` in the settings file, or `CHIMERA_STOP_ON_TOOL_FAILURE=true`.
+
+### Inspecting the policy
+
+`chimera policy show` prints the settings, rules, completion checks and hooks, and whether they are in force. `chimera policy check TOOL --path PATH` or `--command "COMMAND"` says what the rules decide for one action without running it. `chimera policy untrust` withdraws the allow rules, completion checks and hooks. Chat and the ordinary terminal say when a rule allowed or denied an action, and the saved conversation records it.
+
 Scripts can use `--format json`. Without interactive review, an action is normally denied. `CHIMERA_WAIT_APPROVAL=1` lets an ordinary run wait for an exact decision from another terminal in the same project. A program reading structured output must still inspect the final result and process exit status.
+
+### Unattended runs
+
+For CI and other runs nobody is watching, declare what the run may do in a policy file and name it:
+
+```sh
+chimera --format json run --unattended --policy ci/policy.json "Fix the failing tests"
+```
+
+- `--unattended` never asks. An action that would need your approval is refused at once, and the model is told, so it can finish without it or say that it is needed. Each refusal is recorded.
+- `--policy FILE` uses that file instead of the project's `chimera-policy.json`, for this run only. Its allow rules, [completion checks](#completion-checks) and [hooks](#hooks) are in force without `chimera policy trust`: naming the file when you start the run is the review. It is read once, when the run starts, so nothing the run does can change it. The project's own file and its trust record are not used or changed.
+- `--policy` is accepted only together with `--unattended`.
+- `--unattended` cannot be combined with `--mcp-config`, because starting an external tool program needs your review. The run is refused before anything starts.
+- Deny rules, read-only, disabled tools and the sandbox apply as always. The [autonomy level](#how-much-runs-without-asking) saved for the project still applies, so at `edits` or `high` some actions run without an allow rule.
+- Messages about a rule call the rules `chimera-policy.json`; in a run with `--policy` they mean the file you named.
+
+Exit status:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Done. Completion checks, if any, passed. |
+| 1 | Error: the model service failed, the policy file is not valid, a run_start hook failed, or similar. |
+| 2 | Unfinished: the completion checks still failed after three tries, or the work limit was reached. The work is saved. |
+
+With `--format json` the first line names the policy (`policy_declared`), each tool call, rule decision, check and hook is a line of its own, and the last line has `success`, `unfinished` and the full result.
+
+A ready-made GitHub Actions workflow and policy are in [`examples/github-actions`](../examples/github-actions/README.md).
 
 ## Save, resume, and recover
 
@@ -379,6 +607,9 @@ Inspect destinations with `notify destinations`; disable one with `notify disabl
 | Request timeout | Inspect the service and its model load. Adjust the configured time limits if appropriate. |
 | Tool or file change denied | Inspect saved policy, disabled tools, and the exact pending action. Approval is specific and expires. |
 | Work limit reached | Progress is saved. Resume with a smaller request or intentionally adjust `max_iterations`. |
+| "The completion checks still fail" | The request is unfinished and saved. Read the check output in the message, fix the cause or ask again. See [Completion checks](#completion-checks). |
+| "…the file is not trusted" | Review and trust the policy file with `chimera policy trust` or `/permissions`. |
+| "Blocked by before_tool hook" | A hook in the policy file refused the action. Its output is in the message. |
 | Saved session missing | Run `session list` in the original project folder. |
 | Saved record damaged | Use `session recover SESSION_ID`; preserve the damaged record. |
 | Background job paused | Inspect its saved result and pending approvals before `jobs resume JOB_ID`. |

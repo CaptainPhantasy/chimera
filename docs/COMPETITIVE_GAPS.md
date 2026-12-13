@@ -45,28 +45,28 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 
 | # | Gap | Class | Priority | Status at `7190d99` |
 |---|---|---|---|---|
-| 1 | Context compaction | Feature (caution) | P1 | Open |
-| 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Open |
+| 1 | Context compaction | Feature (caution) | P1 | Done |
+| 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Done |
 | 3 | Native providers and account sign-in | Feature | P2 | Partly done |
 | 4 | Persistent model selection | Determinism | P1 | Done |
 | 5 | Reasoning-effort control | Determinism | P1 | Open |
 | 6 | Continue / new conversation in chat | Feature | P1 | Mostly done |
-| 7 | Persistent allow/deny rules | Determinism | P0 | Open |
-| 8 | One unified permission mode | Determinism | P0 | Partly done |
-| 9 | Linux and Windows sandbox | Feature | P1 | Open |
+| 7 | Persistent allow/deny rules | Determinism | P0 | Done |
+| 8 | One unified permission mode | Determinism | P0 | Mostly done |
+| 9 | Linux and Windows sandbox | Feature | P1 | Linux done |
 | 10 | Diff preview in approvals | Feature | P0 | Done in chat |
 | 11 | `@file` mentions with fuzzy search | Determinism | P1 | Open |
 | 12 | Image and screenshot input | Feature | P3 | Open |
 | 13 | Web fetch and search tools | Feature (caution) | P2 | Open |
 | 14 | Automatic checkpoints and rewind | Determinism | P0 | Mostly done |
 | 15 | MCP in chat and over HTTP | Feature | P1 | Partly done |
-| 16 | Lifecycle hooks | Determinism | P0 | Open |
+| 16 | Lifecycle hooks | Determinism | P0 | Done |
 | 17 | Custom slash commands | Determinism | P1 | Partly done |
 | 18 | Helper agents from chat | Feature (caution) | P3 | Open |
 | 19 | Editor integration | Feature | P3 | Open |
-| 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Open |
-| 21 | Single policy-as-code file | Determinism | P0 | Open |
-| 22 | Verification gates on completion | Determinism | P0 | Open |
+| 20 | Unattended / CI runs with declared permissions | Determinism | P0 | Done |
+| 21 | Single policy-as-code file | Determinism | P0 | Done |
+| 22 | Verification gates on completion | Determinism | P0 | Done |
 | 23 | Run manifest and reproducible replay | Determinism | P0 | Open |
 | 24 | Documentation claims match the build | Credibility | P0 | Done |
 | 25 | Public reproducibility and benchmark results | Credibility | P2 | Open |
@@ -77,11 +77,13 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 ## Part 1 — The 20 competitor gaps
 
 ### 1. Context compaction
-- **CHIMERA:** Work stops when the conversation reaches 4 MiB or 4,096 messages. Nothing is summarized (`crates/chimera-core/src/agent.rs:20`, `:261`).
+- **Update, 13 December 2026:** done. Near the model's limit the harness shortens old tool output, then summarizes the oldest messages if needed (`crates/chimera-core/src/compaction.rs`). Each step is logged with sizes and reason; shortened output stays in the session record and a restore point is saved before a summary. The limit comes from the model in use: a setting, the service's model list, or its refusal. `agent.compaction` is `auto`, `trim` or `off`. There is no manual `/compact` command.
+- **CHIMERA (before):** Work stopped when the conversation reached 4 MiB or 4,096 messages. Nothing was summarized.
 - **Competitors:** Claude Code has `/compact [focus]` and compacts automatically near the limit. Codex CLI has `/compact`. OpenCode compacts automatically.
 - **Needed:** Compaction the harness controls. Record exactly what was summarized, keep the original turns on disk, and allow a policy to turn it off. A model-written summary varies between runs, so it must be logged.
 
 ### 2. Project instruction files
+- **Update, 13 December 2026:** done. `AGENTS.md` and `CHIMERA.md` in the project folder are added to every request, with a 32 KiB cap, and each saved run records which files it loaded (`crates/chimera-core/src/instructions.rs`). A content hash per run is still open and belongs with item 23.
 - **CHIMERA:** A fixed `DEFAULT_SYSTEM_PROMPT` (`crates/chimera-core/src/agent.rs:78`). Nothing loads per-project rules.
 - **Competitors:** Codex reads `AGENTS.md` from the project root down to the working folder (32 KiB default cap). Claude Code loads `CLAUDE.md` at user, project and subfolder level, with `@imports` and `/init`. Gemini CLI uses `GEMINI.md`.
 - **Needed:** Load `AGENTS.md`, plus an optional `CHIMERA.md`, with a size cap. Record its hash with each run.
@@ -108,16 +110,20 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Still needed:** `/new` inside chat and `chimera tui --continue`.
 
 ### 7. Persistent allow/deny rules
+- **Update, 13 December 2026:** done. `chimera-policy.json` holds allow and deny rules by tool, path and command (`crates/chimera-core/src/policy_file.rs`). Deny wins; allow rules need a confirmed trust of the exact file text.
 - **CHIMERA:** Each approval covers one exact action and expires after 5 minutes (`crates/chimera-core/src/approval.rs:52`). There's no "always allow this command".
 - **Competitors:** Claude Code has "Yes, and don't ask again" and `settings.json` rules such as `Bash(npm test:*)` and `Edit(src/**)`. Codex lets edits inside the workspace sandbox run without asking.
 - **Needed:** Allow and deny rules by tool, path and command pattern, versioned in the repo. Deny rules always win. Keep exact-action approval for anything no rule covers. This also cuts the number of prompts people end up approving without reading.
 
 ### 8. One unified permission mode
+- **Update, 13 December 2026 (autonomy):** the review-everything design proved too restrictive in practice. Autonomy now has `edits` (file changes run without asking) and `high` (sandboxed commands too), set with `/auto`, `chimera autonomy set` or `/permissions`. The sandbox and deny rules still apply (`crates/chimera-core/src/approval.rs`, `runs_without_review`).
+- **Update, 13 December 2026:** mostly done. The policy file can set read-only, review-everything and disabled tools, and `/permissions` and `chimera policy show` display the combined result. The older `policy`, `autonomy` and `leash` commands still exist as separate saved settings, and the status bar does not show the combined mode.
 - **CHIMERA (updated):** `/permissions` now shows autonomy, project read-only, disabled tools and pending approvals in one panel. Widening access asks for confirmation; narrowing applies at once (`crates/chimera-tui/src/permissions.rs`). The underlying controls are unchanged, though: separate settings, with `medium` the highest autonomy and `full` rejected (`crates/chimera-core/src/approval.rs` tests).
 - **Competitors:** Claude Code cycles normal → accept-edits → plan with Shift+Tab. Codex has `--full-auto` and `/approvals`. Gemini CLI has `--approval-mode auto_edit` and `--yolo`.
 - **Still needed:** One mode switch, backed by the policy file (item 21), with the effective mode visible in the status bar.
 
 ### 9. Linux and Windows sandbox
+- **Update, 13 December 2026:** Linux is done with Bubblewrap (`crates/chimera-shell/src/process.rs`, `sandboxed_command` for Linux). Windows still has no sandbox and starts no command. `docs/USER_MANUAL.md` lists where the Linux sandbox is weaker than the macOS one.
 - **CHIMERA:** macOS `sandbox-exec` only. Other platforms refuse to run commands (`crates/chimera-shell/src/process.rs:39`, `:68`).
 - **Competitors:** Codex sandboxes Linux with Landlock/seccomp or Bubblewrap and has a native Windows sandbox. Claude Code sandboxes Linux with Bubblewrap.
 - **Needed:** A Linux sandbox using Landlock or Bubblewrap, then Windows. Keep failing closed where no sandbox is available.
@@ -154,7 +160,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Still needed:** The streamable-HTTP transport. Keep per-call approval.
 
 ### 16. Lifecycle hooks
-- **CHIMERA:** No user hooks around tool calls or at the end of a run.
+- **Update, 13 December 2026:** done. `chimera-policy.json` can list `before_tool`, `after_tool`, `run_start` and `run_end` hooks (`crates/chimera-core/src/gates.rs`). A `before_tool` hook can block a call and can never allow one; deny rules are applied first. Hooks run in the sandbox, only from a file the person has trusted, and each run is recorded. There is no notification hook separate from `run_end`.
+- **CHIMERA (before):** No user hooks around tool calls or at the end of a run.
 - **Competitors:** Claude Code has PreToolUse, PostToolUse, Stop, Notification and SessionStart hooks that can block an action or run commands. Codex has a `notify` hook.
 - **Needed:** Pre- and post-tool hooks plus run-start and run-end hooks, with block or allow results. Hooks must not be able to approve actions the policy would otherwise deny.
 
@@ -174,7 +181,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Needed (later):** A small editor bridge for the current selection and diff review.
 
 ### 20. Unattended / CI runs with declared permissions
-- **CHIMERA:** With `--format json`, any action that needs approval is denied, unless `CHIMERA_WAIT_APPROVAL=1` is set and someone approves it from an authenticated terminal in the same project; otherwise the run denies the action (`crates/chimera-cli/src/main.rs`, `docs/USER_MANUAL.md`, Approvals).
+- **Update, 13 December 2026:** done. `chimera run --unattended --policy FILE` never asks, uses that file's rules, checks and hooks for the run, and exits 0 done, 2 unfinished, 1 error. `examples/github-actions` has a workflow and policy; it has not yet been run on GitHub's runners.
+- **CHIMERA (before):** With `--format json`, any action that needs approval is denied, unless `CHIMERA_WAIT_APPROVAL=1` is set and someone approves it from an authenticated terminal in the same project; otherwise the run denies the action (`crates/chimera-cli/src/main.rs`, `docs/USER_MANUAL.md`, Approvals).
 - **Competitors:** Claude Code has `claude -p` with `--output-format stream-json`, `--allowedTools` and a GitHub Action. Codex has `codex exec` and GitHub review.
 - **Needed:** `chimera run --policy ci.toml --format json` with clear exit codes, plus a CI example.
 
@@ -183,10 +191,14 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 These turn the existing supervision features into guarantees the harness enforces by default. Some competitors let users build parts of this themselves (for example, a Claude Code Stop hook that blocks completion until tests pass). None known to this review ships it built in.
 
 ### 21. Single policy-as-code file
+**Update, 13 December 2026:** done as `chimera-policy.json`, in JSON rather than TOML so no new dependency was needed. The trusted file text is recorded for each project; a per-run hash is still open and belongs with item 23.
+
 Replace `policy`, `autonomy`, `leash` and `--profile` with one versioned file (for example `.chimera/policy.toml`) holding modes plus allow/deny rules. The harness evaluates it the same way every time and records its hash with each run. Items 7 and 8 depend on this.
 
 ### 22. Verification gates on completion
-A run can't report success until its named `eval` checks pass (`chimera eval` already exists). A failed gate leaves the run unfinished, with the failing output attached.
+**Update, 13 December 2026:** done. `gates` in `chimera-policy.json` name commands or saved `eval` checks. When the model says it is finished, the harness runs them through the evaluator; a failure is shown to the model for up to three tries, and after that the run ends `unfinished` with the failing output (`crates/chimera-core/src/gates.rs`, `crates/chimera-core/src/agent.rs`). A request that changed nothing is not checked.
+
+Original entry: a run can't report success until its named `eval` checks pass (`chimera eval` already exists). A failed gate leaves the run unfinished, with the failing output attached.
 
 ### 23. Run manifest and reproducible replay
 Each run writes a manifest: model, sampling settings, system-prompt and instruction-file hashes, policy hash, tool versions, and every tool call with its result. `replay` can then re-execute it and report where results differ, instead of only displaying the saved conversation.
@@ -257,7 +269,7 @@ Updated 23 October 2026. Items marked done are removed; partly done items keep o
 
 | Step | Items | Why |
 |---|---|---|
-| 1 | 2 | Items 24 and 10 are done; project instruction files are the remaining small daily-use gap |
+| 1 | — | Done: items 2, 10 and 24 |
 | 2 | 21, 7, 8 | Biggest combined safety and usability gain; `/permissions` is a ready home for the rules |
 | 3 | 16, 14 (remaining) | The core enforced guarantees; rewind already covers most of 14 |
 | 4 | 22, 23, 20 | The position no competitor holds |

@@ -101,6 +101,18 @@ pub struct ProviderConfig {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_response_bytes")]
     pub max_response_bytes: usize,
+    /// Context windows in tokens, by exact model name, for models whose
+    /// service does not report one. A model not listed here uses what its
+    /// service reports.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub context_windows: std::collections::BTreeMap<String, u64>,
+}
+
+impl ProviderConfig {
+    /// The context window the user declared for the model in use, if any.
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_windows.get(&self.model).copied()
+    }
 }
 
 impl std::fmt::Debug for ProviderConfig {
@@ -115,6 +127,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("context_windows", &self.context_windows)
             .finish()
     }
 }
@@ -131,6 +144,7 @@ impl Default for ProviderConfig {
             request_timeout_secs: default_request_timeout(),
             idle_timeout_secs: default_idle_timeout(),
             max_response_bytes: default_response_bytes(),
+            context_windows: Default::default(),
         }
     }
 }
@@ -141,12 +155,26 @@ impl Default for ProviderConfig {
 pub struct AgentConfig {
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
+    /// Add the project's `AGENTS.md` and `CHIMERA.md` to each request.
+    #[serde(default = "default_project_instructions")]
+    pub project_instructions: bool,
+    /// How a long conversation is kept within the model's limit: `auto`
+    /// (shorten old tool output, then summarize), `trim` (shorten only), or `off`.
+    #[serde(default = "default_compaction")]
+    pub compaction: String,
+    /// End a request at the first failed tool call. Off by default: the model
+    /// is shown the failure and can correct it.
+    #[serde(default)]
+    pub stop_on_tool_failure: bool,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_iterations: default_max_iterations(),
+            project_instructions: default_project_instructions(),
+            compaction: default_compaction(),
+            stop_on_tool_failure: false,
         }
     }
 }
@@ -175,6 +203,14 @@ fn default_temperature() -> f32 {
 }
 fn default_max_tokens() -> u32 {
     8192
+}
+fn default_compaction() -> String {
+    "auto".to_string()
+}
+/// The accepted values of `agent.compaction`.
+pub const COMPACTION_MODES: [&str; 3] = ["auto", "trim", "off"];
+fn default_project_instructions() -> bool {
+    true
 }
 fn default_max_iterations() -> usize {
     40
@@ -303,6 +339,21 @@ impl Config {
         parse!("CHIMERA_TEMPERATURE", self.provider.temperature);
         parse!("CHIMERA_MAX_TOKENS", self.provider.max_tokens);
         parse!("CHIMERA_MAX_ITERATIONS", self.agent.max_iterations);
+        if let Some(value) = env("CHIMERA_CONTEXT_WINDOW") {
+            // Applies to the model in use, which the lines above have already settled.
+            let tokens = value.parse().context("CHIMERA_CONTEXT_WINDOW has an invalid numeric value")?;
+            self.provider.context_windows.insert(self.provider.model.clone(), tokens);
+        }
+        if let Some(value) = env("CHIMERA_COMPACTION") {
+            self.agent.compaction = value;
+        }
+        if let Some(value) = env("CHIMERA_STOP_ON_TOOL_FAILURE") {
+            self.agent.stop_on_tool_failure = match value.as_str() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => anyhow::bail!("CHIMERA_STOP_ON_TOOL_FAILURE must be true or false"),
+            };
+        }
         parse!(
             "CHIMERA_REQUEST_TIMEOUT_SECS",
             self.provider.request_timeout_secs
@@ -339,6 +390,15 @@ impl Config {
         anyhow::ensure!(
             self.agent.max_iterations <= 1000,
             "max_iterations must be at most 1000"
+        );
+        anyhow::ensure!(
+            self.provider.context_windows.len() <= 256
+                && self.provider.context_windows.iter().all(|(model, tokens)| !model.trim().is_empty() && (1_000..=100_000_000).contains(tokens)),
+            "context_windows needs model names with a size between 1000 and 100000000 tokens"
+        );
+        anyhow::ensure!(
+            COMPACTION_MODES.contains(&self.agent.compaction.as_str()),
+            "agent.compaction must be auto, trim, or off"
         );
         anyhow::ensure!(
             (1..=3600).contains(&self.provider.request_timeout_secs),
@@ -486,6 +546,61 @@ mod tests {
     }
 
     #[test]
+    fn context_windows_belong_to_a_model_and_compaction_defaults_to_auto() {
+        let defaults = Config::default();
+        assert_eq!(defaults.agent.compaction, "auto");
+        assert_eq!(defaults.provider.context_window(), None);
+        // An unset map is not written, so existing settings files stay as they are.
+        assert!(!serde_json::to_string(&defaults).unwrap().contains("context_windows"));
+        let path = std::env::temp_dir().join(format!("chimera-config-context-{}.json", uuid_for_test()));
+        std::fs::write(&path, r#"{"provider":{"model":"local-a","context_windows":{"local-a":32768,"local-b":8192}},"agent":{"compaction":"trim"}}"#).unwrap();
+        let cfg = Config::load_with_environment(Some(&path), false, |_| None).unwrap();
+        assert_eq!(cfg.provider.context_window(), Some(32_768));
+        assert_eq!(cfg.agent.compaction, "trim");
+        // Another model does not inherit the first one's size.
+        let other = Config::load_with_environment(Some(&path), true, |key| (key == "CHIMERA_MODEL").then(|| "local-c".into())).unwrap();
+        assert_eq!(other.provider.context_window(), None);
+        // The environment setting applies to the model in use.
+        let env = Config::load_with_environment(Some(&path), true, |key| match key {
+            "CHIMERA_MODEL" => Some("local-b".into()), "CHIMERA_CONTEXT_WINDOW" => Some("16000".into()), "CHIMERA_COMPACTION" => Some("off".into()), _ => None }).unwrap();
+        assert_eq!(env.provider.context_window(), Some(16_000));
+        assert_eq!(env.provider.context_windows["local-a"], 32_768);
+        assert_eq!(env.agent.compaction, "off");
+        std::fs::write(&path, r#"{"provider":{"context_windows":{"m":5}}}"#).unwrap();
+        assert!(Config::load_with_environment(Some(&path), false, |_| None).is_err());
+        std::fs::write(&path, r#"{"agent":{"compaction":"maybe"}}"#).unwrap();
+        assert!(Config::load_with_environment(Some(&path), false, |_| None).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stopping_at_the_first_failed_tool_call_is_off_unless_asked_for() {
+        assert!(!Config::default().agent.stop_on_tool_failure);
+        let path = std::env::temp_dir().join(format!("chimera-config-strict-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"agent":{"stop_on_tool_failure":true}}"#).unwrap();
+        assert!(Config::load_with_environment(Some(&path), false, |_| None).unwrap().agent.stop_on_tool_failure);
+        let setting = |value: &'static str| Config::load_with_environment(Some(&path), true, move |key| (key == "CHIMERA_STOP_ON_TOOL_FAILURE").then(|| value.into()));
+        assert!(!setting("false").unwrap().agent.stop_on_tool_failure);
+        assert!(setting("1").unwrap().agent.stop_on_tool_failure);
+        assert!(setting("sometimes").is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn project_instructions_default_on_and_can_be_turned_off() {
+        assert!(Config::default().agent.project_instructions);
+        let path = std::env::temp_dir().join(format!(
+            "chimera-config-instructions-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"agent":{"project_instructions":false}}"#).unwrap();
+        let cfg = Config::load_with_environment(Some(&path), true, |_| None).unwrap();
+        assert!(!cfg.agent.project_instructions);
+        assert_eq!(cfg.agent.max_iterations, 40);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn from_file_missing_returns_error() {
         let path = std::env::temp_dir().join("definitely-does-not-exist-xyz.json");
         let res = Config::from_file(&path);
@@ -556,6 +671,9 @@ mod tests {
             ("CHIMERA_MODEL", ""),
             ("CHIMERA_BASE_URL", "bad"),
             ("CHIMERA_MAX_ITERATIONS", "1001"),
+            ("CHIMERA_CONTEXT_WINDOW", "many"),
+            ("CHIMERA_CONTEXT_WINDOW", "12"),
+            ("CHIMERA_COMPACTION", "sometimes"),
             ("CHIMERA_REQUEST_TIMEOUT_SECS", "0"),
             ("CHIMERA_MAX_RESPONSE_BYTES", "0"),
         ] {

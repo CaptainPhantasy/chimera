@@ -129,7 +129,7 @@ impl LocalWorldManager {
 
     fn validate_spec(&self, spec: &WorldSpec) -> anyhow::Result<()> {
         anyhow::ensure!(matches!(spec.kind, WorldKind::LocalShell | WorldKind::WorktreeReadOnly | WorldKind::WorktreeReadWrite), "execution backend {:?} is unavailable; no world was created", spec.kind);
-        anyhow::ensure!(cfg!(target_os = "macos"), "native isolated worlds are supported only on macOS");
+        anyhow::ensure!(cfg!(any(target_os = "macos", target_os = "linux")), "native isolated worlds are supported only on macOS and Linux");
         anyhow::ensure!(!spec.network, "network access is not supported by the local isolation policy");
         anyhow::ensure!(spec.image.is_none(), "images require an unavailable container or virtual-machine backend");
         anyhow::ensure!(spec.limits.cpu_cores.is_none() && spec.limits.memory_mb.is_none() && spec.limits.disk_mb.is_none(), "CPU, memory and disk limits require an unavailable resource-isolation backend");
@@ -312,13 +312,12 @@ mod tests {
     fn spec(kind: WorldKind, writable: bool) -> WorldSpec {
         WorldSpec { kind, writable, image: None, root: None, env: HashMap::new(), network: false, label: Some("test".into()), limits: ResourceLimits::default() }
     }
-    // Only the operating-system sandbox tests below need a real repository.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn git(repo: &Path, args: &[&str]) {
         let out = tokio::process::Command::new("git").args(args).current_dir(repo).output().await.unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn repository() -> PathBuf {
         let repo = fixture();
         git(&repo, &["init", "-q"]).await;
@@ -343,7 +342,7 @@ mod tests {
         assert!(manager.list().await.unwrap().is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn worktree_is_real_persists_and_preserves_dirty_files_on_close() {
         let repo = repository().await;
@@ -370,7 +369,7 @@ mod tests {
         assert!(!reopened.list().await.unwrap().contains(&id));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn readonly_world_reads_but_cannot_write() {
         let repo = repository().await;
@@ -384,7 +383,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(manager.inspect(id).await.unwrap().root_path.unwrap().join("source.txt")).unwrap(), "original");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn separate_manager_pause_stops_running_command_and_resume_works() {
         let repo = fixture();
@@ -408,7 +407,7 @@ mod tests {
         assert!(repo.join("ready").exists());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn failed_cleanup_is_an_error_and_keeps_dirty_files() {
         let repo = repository().await;

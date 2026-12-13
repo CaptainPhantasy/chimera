@@ -81,13 +81,21 @@ jobs:
           rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
           rustup default 1.98.0
 
+      # Shell commands run inside Bubblewrap on Linux. Ubuntu runners block
+      # the unprivileged user namespaces it needs unless this setting is off.
+      - name: Install Bubblewrap for isolated commands
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-all --ro-bind / / /bin/true
+
       - name: Build the application
         run: cargo build --locked -p chimera-cli
 
       - name: Reject compiler and static-analysis warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Tests that run a real shell command need the operating-system sandbox,
-      # which is macOS-only today; they report as ignored here, not passed.
+      # Includes the tests that run real commands inside the Linux sandbox.
       - name: Run every workspace test
         run: cargo test --workspace --locked

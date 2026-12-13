@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "rules": [
+    {"effect": "deny", "tool": "*_file", "path": ".github/**", "reason": "workflows are changed by people"},
+    {"effect": "deny", "tool": "bash", "command": "git push *", "reason": "this run never pushes"},
+    {"effect": "allow", "tool": "edit_file", "path": "src/**"},
+    {"effect": "allow", "tool": "edit_file", "path": "tests/**"},
+    {"effect": "allow", "tool": "write_file", "path": "tests/**"},
+    {"effect": "allow", "tool": "bash", "command": "cargo test *"},
+    {"effect": "allow", "tool": "bash", "command": "cargo clippy *"},
+    {"effect": "allow", "tool": "bash", "command": "cargo fmt *"}
+  ],
+  "gates": [
+    {"name": "tests", "command": "cargo test --offline --locked", "timeout_secs": 600},
+    {"name": "format", "command": "cargo fmt --check"}
+  ],
+  "hooks": {
+    "after_tool": [{"tool": "edit_file", "path": "src/**", "command": "cargo fmt --check"}]
+  }
+}

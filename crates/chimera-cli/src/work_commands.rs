@@ -33,6 +33,10 @@ async fn run_team(
         max_iterations: cfg.agent.max_iterations,
         temperature: Some(cfg.provider.temperature),
         max_tokens: Some(cfg.provider.max_tokens),
+        project_instructions: cfg.agent.project_instructions,
+        context_window: cfg.provider.context_window(),
+        compaction: cfg.agent.compaction.parse()?,
+        stop_on_tool_failure: cfg.agent.stop_on_tool_failure,
         ..Default::default()
     };
     let execute = registry.execute(

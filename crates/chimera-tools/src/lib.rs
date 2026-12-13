@@ -909,11 +909,9 @@ mod default_router_tests {
     use std::path::Path;
 
     fn unique_dir() -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("chimera-tools-test-{nanos}"));
+        // A clock reading is not unique: tests run in parallel and some
+        // systems only tick every microsecond, so two tests shared a folder.
+        let dir = std::env::temp_dir().join(format!("chimera-tools-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

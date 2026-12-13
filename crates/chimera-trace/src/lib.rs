@@ -324,11 +324,9 @@ mod file_tests {
     use super::*;
 
     fn unique_root() -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("chimera-trace-test-{nanos}"))
+        // A clock reading is not unique: tests run in parallel and some
+        // systems only tick every microsecond, so two tests shared a folder.
+        std::env::temp_dir().join(format!("chimera-trace-test-{}", uuid::Uuid::new_v4()))
     }
 
     fn sample_event(session: SessionId, creature: Option<CreatureId>) -> TraceEvent {

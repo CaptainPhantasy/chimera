@@ -314,7 +314,35 @@ impl ShellManager for ProcessShellManager {
 mod process_tests {
     use super::*;
 
+    /// Without an operating-system sandbox no command may start at all.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    async fn commands_fail_closed_without_an_os_sandbox() {
+        let dir = std::env::temp_dir().join(format!("chimera-shell-closed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("ran");
+        let error = process::run_scoped_command(
+            &dir,
+            &dir,
+            &format!("touch {}", marker.display()),
+            &std::collections::HashMap::new(),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("no command was started"));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    // Runs a real command, which needs the operating-system sandbox. Only
+    // macOS has one today; the Linux sandbox is item 9 in
+    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
+    )]
     async fn spawn_exec_and_list() {
         let mgr = ProcessShellManager::new();
         let spec = ShellSpec {
@@ -363,6 +391,13 @@ mod process_tests {
     }
 
     #[tokio::test]
+    // Runs a real command, which needs the operating-system sandbox. Only
+    // macOS has one today; the Linux sandbox is item 9 in
+    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
+    )]
     async fn transcript_records_events() {
         let mgr = ProcessShellManager::new();
         let spec = ShellSpec {

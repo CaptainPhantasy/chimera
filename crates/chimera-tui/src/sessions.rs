@@ -510,14 +510,28 @@ mod tests {
         created: chrono::DateTime<chrono::Utc>,
     ) -> uuid::Uuid {
         let store = FileSessionStore::new(root.to_path_buf());
-        store
+        let id = store
             .create(SessionMeta {
                 label: label.into(),
                 objective: format!("{label} objective"),
                 created_at: created,
             })
             .await
+            .unwrap();
+        // The chooser orders by last activity, which includes the saved file's
+        // modification time. Pin it to the creation time so row order never
+        // depends on how quickly two fixtures were written.
+        let saved = root
+            .join(".chimera")
+            .join("sessions")
+            .join(format!("{id}.json"));
+        std::fs::File::options()
+            .write(true)
+            .open(saved)
             .unwrap()
+            .set_modified(created.into())
+            .unwrap();
+        id
     }
 
     fn rows(dialog: &Dialog) -> Vec<(String, String, String)> {

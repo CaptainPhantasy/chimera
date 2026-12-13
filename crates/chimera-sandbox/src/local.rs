@@ -312,10 +312,13 @@ mod tests {
     fn spec(kind: WorldKind, writable: bool) -> WorldSpec {
         WorldSpec { kind, writable, image: None, root: None, env: HashMap::new(), network: false, label: Some("test".into()), limits: ResourceLimits::default() }
     }
+    // Only the operating-system sandbox tests below need a real repository.
+    #[cfg(target_os = "macos")]
     async fn git(repo: &Path, args: &[&str]) {
         let out = tokio::process::Command::new("git").args(args).current_dir(repo).output().await.unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
+    #[cfg(target_os = "macos")]
     async fn repository() -> PathBuf {
         let repo = fixture();
         git(&repo, &["init", "-q"]).await;

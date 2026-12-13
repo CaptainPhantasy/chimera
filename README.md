@@ -2,7 +2,7 @@
 
 **One shell. Many creatures. Actual work.**
 
-CHIMERA 0.1.0 · Documentation reviewed 14 October 2026.
+CHIMERA 0.1.0-beta · Documentation reviewed 14 October 2026, updated 13 December 2026.
 
 Built in **Floyds Labs**. Fueled by caffeine, stubbornness, and the belief that your tools should earn their place on your machine.
 
@@ -24,7 +24,21 @@ Bring your own model. Keep your hands on the controls. Make the machine show its
 
 ## Get it on the bench
 
-This version targets **macOS**. Building from source needs Rust and Cargo; the current build uses Rust 1.98. Use the checked-in dependency versions:
+This version targets **macOS**.
+
+**From a release.** Each tagged version on the [releases page](https://github.com/CaptainPhantasy/chimera/releases) has an archive for Apple silicon Macs and a `SHA256SUMS` file. Download both into one folder, then check the archive and install it:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+tar -xzf chimera-*-aarch64-apple-darwin.tar.gz
+cd chimera-*-aarch64-apple-darwin
+python3 install.py install --package . --prefix "$HOME/.local"
+"$HOME/.local/bin/chimera" --version
+```
+
+The archive is not signed or notarized by Apple. On other Macs, build from source.
+
+**From source.** You need Rust and Cargo; the current build uses Rust 1.98. Use the checked-in dependency versions:
 
 ```sh
 git clone https://github.com/CaptainPhantasy/chimera.git

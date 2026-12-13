@@ -1,10 +1,10 @@
 # CHIMERA user manual
 
-Reviewed 14 October 2026.
+Reviewed 14 October 2026. Updated 13 December 2026.
 
 [README](../README.md) · [Quick start](QUICKSTART.md) · [Commands sheet](COMMANDS.md)
 
-CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes version 0.1.0 and its macOS execution path.
+CHIMERA brings a language model into your project terminal. You supply the model connection and the request. CHIMERA supplies the tools, saved conversations, and action review. This manual describes version 0.1.0-beta and its macOS execution path.
 
 ## Contents
 

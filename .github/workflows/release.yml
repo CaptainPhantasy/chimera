@@ -1,0 +1,130 @@
+name: Release
+
+# Pushing a tag such as v0.1.0-beta builds, tests, packages and publishes it.
+# On a pull request that changes the release tooling, the same build and
+# packaging steps run and the package is kept as a workflow artifact only.
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package-release.py"
+      - "scripts/release-build.py"
+      - "scripts/install.py"
+      - "Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos-package:
+    name: Build and package for macOS (Apple silicon)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out the exact revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+
+      # A tag must name the version the program reports, so the published
+      # archive, `chimera --version` and the changelog entry all agree.
+      - name: Check the tag matches the workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match workspace version $version" >&2
+            exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "CHANGELOG.md has no entry for $version" >&2; exit 1; }
+
+      - name: Run every workspace test
+        run: cargo test --workspace --locked
+
+      - name: Build the optimized program and record what was built
+        run: python3 scripts/release-build.py --report dist/build-report.json
+
+      - name: Package the program with its installer
+        run: |
+          python3 scripts/package-release.py \
+            --binary target/release/chimera \
+            --build-info dist/build-report.json \
+            --output-dir dist/packages
+          mkdir release
+          cp dist/packages/*/chimera-*.tar.gz release/
+          cd release
+          shasum -a 256 chimera-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      # The unpacked archive must install and run before anything is published.
+      - name: Install from the archive and run it
+        run: |
+          mkdir unpacked && tar -xzf release/chimera-*.tar.gz -C unpacked
+          cd unpacked/chimera-*
+          shasum -a 256 -c SHA256SUMS
+          python3 install.py install --package . --prefix "$RUNNER_TEMP/chimera-prefix"
+          "$RUNNER_TEMP/chimera-prefix/bin/chimera" --version
+
+      - name: Keep the package with this workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: chimera-macos-package
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the changelog
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the package
+        uses: actions/download-artifact@v4
+        with:
+          name: chimera-macos-package
+          path: release
+
+      - name: Take the release notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [$version]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "CHIMERA ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md \
+            --verify-tag $flags

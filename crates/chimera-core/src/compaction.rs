@@ -156,6 +156,16 @@ pub struct Report {
     pub summary: Option<String>,
     pub window_tokens: Option<u64>,
     pub limit_bytes: usize,
+    /// Tokens the summary request used, when the service reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SummaryTokens>,
+}
+
+/// Token counts of one summary request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryTokens {
+    pub prompt: u64,
+    pub completion: u64,
 }
 
 impl Report {
@@ -208,6 +218,7 @@ fn report(stage: &str, reason: &str, before: (usize, usize), messages: &[Message
         summary: None,
         window_tokens: budget.window_tokens,
         limit_bytes: budget.limit_bytes,
+        usage: None,
     }
 }
 
@@ -362,6 +373,7 @@ pub async fn summarize(provider: &dyn LlmProvider, model: &str, messages: &mut V
         extra: Default::default(),
     };
     let response = provider.complete(&request).await.map_err(|error| anyhow::anyhow!("the model could not summarize the earlier conversation: {error}"))?;
+    let usage = response.usage.as_ref().map(|usage| SummaryTokens { prompt: usage.prompt_tokens, completion: usage.completion_tokens });
     let summary = response.content.unwrap_or_default();
     let summary = summary.trim();
     anyhow::ensure!(!summary.is_empty(), "the model returned an empty summary of the earlier conversation");
@@ -390,6 +402,7 @@ pub async fn summarize(provider: &dyn LlmProvider, model: &str, messages: &mut V
     let mut done = report("summary", reason, before, messages, budget);
     done.summarized_messages = replaced;
     done.summary = Some(summary.to_string());
+    done.usage = usage;
     Ok(Some(done))
 }
 
@@ -484,7 +497,7 @@ pub fn shortened_report(before: usize, after: usize, limits: &Limits) -> Report 
     let budget = limits.budget();
     Report { stage: "result".into(), reason: "one tool result was too large for the model's context".into(), before_bytes: before, after_bytes: after,
         before_messages: 0, after_messages: 0, trimmed_results: 1, trimmed_arguments: 0, summarized_messages: 0, summary: None,
-        window_tokens: budget.window_tokens, limit_bytes: budget.limit_bytes }
+        window_tokens: budget.window_tokens, limit_bytes: budget.limit_bytes, usage: None }
 }
 
 #[cfg(test)]

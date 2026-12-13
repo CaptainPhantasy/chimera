@@ -493,7 +493,10 @@ fn matches(rule: &Rule, call: &ToolCall, root: &Path, effect: Effect) -> bool {
             // A path that leaves the project is never allowed by a rule.
             return false;
         };
-        let Ok(glob) = path_glob(pattern) else { return false };
+        // A deny rule ignores letter case, because on a case-insensitive disk
+        // (the macOS default) `Secrets/key` and `secrets/key` are one file.
+        // An allow rule keeps it, so a differently written path is asked about.
+        let Ok(glob) = glob_for(pattern, matches!(effect, Effect::Deny)) else { return false };
         if !glob.is_match(&relative) {
             return false;
         }
@@ -534,7 +537,11 @@ fn relative_path(path: &str, root: &Path) -> Option<PathBuf> {
 
 /// `*` stays inside one folder name and `**` crosses folders.
 fn path_glob(pattern: &str) -> Result<globset::GlobMatcher> {
-    Ok(globset::GlobBuilder::new(pattern).literal_separator(true).build()?.compile_matcher())
+    glob_for(pattern, false)
+}
+
+fn glob_for(pattern: &str, ignore_case: bool) -> Result<globset::GlobMatcher> {
+    Ok(globset::GlobBuilder::new(pattern).literal_separator(true).case_insensitive(ignore_case).build()?.compile_matcher())
 }
 
 /// `*` matches any run of characters; everything else is literal.
@@ -626,6 +633,17 @@ mod tests {
                 Verdict::Deny { rule: 1, reason: "pushes are done by hand".into() }
             );
         }
+    }
+
+    #[test]
+    fn a_path_deny_rule_ignores_letter_case_and_an_allow_rule_does_not() {
+        let root = Path::new("/project");
+        let policy = loaded(true);
+        for path in ["migrations/001.sql", "Migrations/001.sql", "MIGRATIONS/sub/x.sql", "/project/MiGrAtIoNs/x"] {
+            assert!(matches!(policy.evaluate(&call("edit_file", json!({"path": path})), root), Verdict::Deny { rule: 2, .. }), "{path}");
+        }
+        assert_eq!(policy.evaluate(&call("edit_file", json!({"path": "src/lib.rs"})), root), Verdict::Allow { rule: 4 });
+        assert_eq!(policy.evaluate(&call("edit_file", json!({"path": "SRC/lib.rs"})), root), Verdict::Ask);
     }
 
     #[test]

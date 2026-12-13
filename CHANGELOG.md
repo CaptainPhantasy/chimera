@@ -22,6 +22,10 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ### Fixed
 
+- **Safety review fixes.** Deny-rule path patterns now ignore letter case. Deny rules are checked again after an approval wait. A `before_tool` hook that cannot run, because the shell tool is unavailable, now blocks the call instead of being skipped. A protected name that links elsewhere inside the project stops Linux commands instead of exposing the file. `AGENTS.md` links to protected files are not read. An action needing a person in a team member's settings is no longer run automatically by the autonomy level. Completion checks now run after a failed command that may have left changes. A broken policy file no longer blocks terminal commands that stop or narrow the agent, such as `chimera autonomy set none`.
+- **Cancelling during start or end hooks works.** A cancelled request no longer waits for a slow `run_start` or `run_end` hook.
+- **Token totals include compaction summaries** when the model service reports usage for them.
+- **Linked Git worktrees work in the Linux sandbox.**
 - **Long requests no longer fail with "record exceeds 32 MiB limit".** Every step of a request saved a full copy of the conversation in the session record, so a request died after a few dozen tool calls. Only the latest copy is kept now; checkpoints still keep their own. In a measured run with 32 KB tool results, a request went from 31 tool calls to 125 before reaching the next limit, the 4 MiB conversation cap.
 
 ## [0.1.0-beta] - 2026-12-13

@@ -56,6 +56,8 @@ The same names are protected as on macOS. `.env`, `.env.*`, `.ssh`, `.aws`, `.co
 - An approved command can delete or rename ordinary project files. On macOS the sandbox refuses deletion.
 - A project with more than one million files is refused, because every entry is checked for protected names before each command.
 
+A protected name that is a link to somewhere else inside the project, for example `.env` linking to `config/values`, stops every command with a message, because the sandbox cannot protect the file it leads to. Remove or replace the link. A link that leads outside the project is covered by the placeholder as usual. In a linked Git worktree the main repository's Git folders are mounted read-only, so `git status` and `git diff` work.
+
 Two empty placeholders are kept in `~/.chimera/sandbox/`. Release archives are built for macOS only, so build from source on Linux.
 
 ### Installing a local release package
@@ -298,14 +300,15 @@ Each rule names a `tool` and may add a `path` or a `command`. `reason` is shown 
 
 How rules are applied:
 
-- **Deny wins.** A deny rule applies as soon as the file exists, and nothing overrides it.
+- **Deny wins.** A deny rule applies as soon as the file exists, and nothing overrides it. It is checked again just before the action runs, so a rule added while an approval was waiting still applies.
+- **Path patterns in deny rules ignore letter case**, so `secrets/**` also covers `Secrets/key`. Allow rules match case exactly.
 - **Allow rules need your trust.** They do nothing until you review them and trust that exact version of the file: run `chimera policy trust` in a terminal, or choose the policy file row in `/permissions`. The same trust covers [completion checks](#completion-checks) and [hooks](#hooks), and the review lists every command CHIMERA would run. Any later change to the file, even one character, withdraws the trust until you review it again. A cloned or pulled project therefore cannot grant itself anything.
 - **Everything else is reviewed as before.**
 - **An allow rule matches one plain command only.** A command that contains `;`, `&`, `|`, `<`, `>`, `$`, backticks, brackets, wildcards or a line break is always reviewed, so `cargo test; rm -rf src` is not covered by `cargo test *`.
 - **An allow rule trusts the program with any arguments you allow.** Allowed commands still run inside the sandbox, with no network.
 - **Deny rules for commands are a guard-rail.** They match the whole command and each part of a chain such as `a && b`, but a command can be written in ways a pattern does not catch. Review and the sandbox remain the enforcement.
 - **The agent cannot change the file.** The file tools refuse to write it, and the sandbox makes it read-only for commands.
-- **A file that cannot be read as rules stops requests** with a message, so a typing mistake never silently removes your deny rules.
+- **A file that cannot be read as rules stops requests** with a message, so a typing mistake never silently removes your deny rules. Terminal commands that stop or narrow the agent, such as `chimera autonomy set none` and `chimera deny`, still work while the file is broken.
 
 The file can also tighten the saved settings. `"read_only": true` denies changes and commands, `"review": "everything"` asks before every tool call, and `"disabled_tools": ["bash"]` turns tools off. These only narrow, so they apply without trust.
 
@@ -374,7 +377,7 @@ Hooks run only when you have trusted the file. Until then:
 - A tool call covered by a `before_tool` hook is refused, with a message naming `chimera policy trust`. A guard is never skipped silently.
 - Other hooks do not run, and the request says so once.
 
-Hooks run through the sandboxed shell tool. Where that tool is unavailable (PLAN mode, a read-only project, or the shell tool disabled), hooks do not run and the request says so once; nothing can be changed in those modes anyway. Every hook that runs is recorded in the saved conversation with its exit code and output. Hooks that pass are not announced on screen; failures are.
+Hooks run through the sandboxed shell tool. Where that tool is unavailable (PLAN mode, a read-only project, or the shell tool disabled), a tool call covered by a `before_tool` hook is refused, because its guard cannot run; other hooks do not run and the request says so once. Cancelling a request also stops a running `run_start` or `run_end` hook. Every hook that runs is recorded in the saved conversation with its exit code and output. Hooks that pass are not announced on screen; failures are.
 
 ### When a tool call fails
 

@@ -138,6 +138,8 @@ impl SavedSession {
         let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = crate::gates::ProjectGate { commands, store: store.clone(), session: self.id, events: events.clone(), changed: changed.clone() };
         let guarded = SavedRouter { inner: tools, events: events.clone(), store: store.clone(), session: self.id, root:self.root.clone(), edited: edited.clone(), hooks: hooks.clone(), changed, unattended: self.unattended };
+        // Start hooks can take minutes; stopping the request stops them too.
+        let mut setup_cancel = cancellation.clone();
         let setup = async {
             // Order: the configured prompt, the project's instruction files, then saved facts.
             let mut with_instructions = config.clone();
@@ -150,14 +152,19 @@ impl SavedSession {
                 hooks.run_start(&loaded).await?;
             }
             Ok::<_, anyhow::Error>(prepared)
-        }.await;
+        };
+        let setup = tokio::select! {
+            biased;
+            _ = until_cancelled(&mut setup_cancel) => Err(anyhow::anyhow!("cancelled by user")),
+            prepared = setup => prepared,
+        };
         let (effective_config, definitions) = match setup {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.messages.push(Message::user(objective));
                 store.append_event(self.id, SessionEvent::Custom {key:"messages".into(),payload:serde_json::to_value(&self.messages)?}).await?;
                 store.append_event(self.id, SessionEvent::Custom {key:"run_error".into(),payload:json!({"error":format!("{error:#}")})}).await?;
-                store.close(self.id, "failed").await?;
+                store.close(self.id, if *cancellation.borrow() { "cancelled" } else { "failed" }).await?;
                 return Err(error);
             }
         };
@@ -294,7 +301,12 @@ impl SavedSession {
                     agent::DoneReason::MaxIterations | agent::DoneReason::GateFailed => "unfinished",
                     agent::DoneReason::Error => "failed",
                 };
-                hooks.run_end(&self.root, status).await;
+                let mut end_cancel = cancellation.clone();
+                tokio::select! {
+                    biased;
+                    _ = until_cancelled(&mut end_cancel) => {},
+                    _ = hooks.run_end(&self.root, status) => {},
+                }
                 store.close(self.id, status).await?;
                 Ok(result)
             }
@@ -311,7 +323,14 @@ impl SavedSession {
                 }).await?;
                 checkpoint_edited_files(&store, self.id, &edited).await;
                 // A cancelled request stops at once; its end hooks are not run.
-                if !*cancellation.borrow() { hooks.run_end(&self.root, "failed").await; }
+                if !*cancellation.borrow() {
+                    let mut end_cancel = cancellation.clone();
+                    tokio::select! {
+                        biased;
+                        _ = until_cancelled(&mut end_cancel) => {},
+                        _ = hooks.run_end(&self.root, "failed") => {},
+                    }
+                }
                 store.close(self.id, if *cancellation.borrow() { "cancelled" } else { "failed" }).await?;
                 Err(error)
             }
@@ -387,7 +406,7 @@ struct SavedRouter {
     root:PathBuf,
     edited: Arc<Mutex<Vec<PathBuf>>>,
     hooks: Arc<crate::gates::HookRunner>,
-    /// Set once a tool that can change something has succeeded.
+    /// Set once a tool that can change something has been run.
     changed: Arc<std::sync::atomic::AtomicBool>,
     unattended: bool,
 }
@@ -432,7 +451,8 @@ impl ToolRouter for SavedRouter {
         // without a prompt. Deny rules were applied above, read-only and
         // disabled tools were checked, and commands still run in the sandbox.
         let autonomy=policy.effective()?.autonomy;
-        let allowed_by_autonomy=allowed_by_rule.is_none() && call.world.is_none() && crate::approval::runs_without_review(&autonomy,&call.tool);
+        let allowed_by_autonomy=allowed_by_rule.is_none() && call.world.is_none() && crate::approval::runs_without_review(&autonomy,&call.tool)
+            && !self.inner.requires_person(&call).await?;
         if let (Some(rule),true)=(allowed_by_rule,review_every_action || inner_approval) {
             // A trusted allow rule stands in for the prompt. The action is
             // recorded and shown, and still runs inside the sandbox.
@@ -490,12 +510,20 @@ impl ToolRouter for SavedRouter {
             if inner_approval {self.inner.approve_once(&call).await?;}
         }
         policy.check(&call.tool,descriptor.read_only)?;
+        // An approval can take minutes. A deny rule saved meanwhile still wins.
+        if let Some(Verdict::Deny {rule,reason})=policy_file::load(&self.root)?.as_ref().map(|rules|rules.evaluate(&call,&self.root)) {
+            self.store.append_event(self.session, SessionEvent::Custom {key:"policy_denied".into(),payload:json!({"tool":call.tool,"rule":rule,"reason":reason})}).await?;
+            let _=self.events.send(RunEvent::Update {kind:"policy".into(),value:json!({"decision":"denied","tool":call.tool,"rule":rule,"reason":reason})}).await;
+            anyhow::bail!("denied by rule {rule} in {POLICY_FILE}: {reason}");
+        }
         self.store.append_event(self.session, SessionEvent::ToolCalled {
             tool: call.tool.clone(), args: call.args.clone(),
         }).await?;
+        // A command that fails or times out can still leave edits behind, so
+        // any call that may change something counts, whatever its outcome.
+        if !descriptor.read_only {self.changed.store(true,std::sync::atomic::Ordering::SeqCst);}
         let mut result = self.inner.call(call.clone()).await;
         if let Ok(done)=&mut result {
-            if done.ok && !descriptor.read_only {self.changed.store(true,std::sync::atomic::Ordering::SeqCst);}
             if let Some(loaded)=&loaded {self.hooks.after_tool(loaded,&call,done).await;}
         }
         if result.is_ok() && matches!(call.tool.as_str(), "write_file" | "edit_file") {
@@ -511,6 +539,19 @@ impl ToolRouter for SavedRouter {
             },
         }).await?;
         result
+    }
+}
+
+/// Resolves once the request is cancelled. A canceller that went away
+/// without cancelling never resolves it, so hooks are not cut short by that.
+async fn until_cancelled(cancellation: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancellation.borrow_and_update() {
+            return;
+        }
+        if cancellation.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -1002,6 +1043,26 @@ mod tests {
         assert_eq!(hooks.iter().filter(|hook| hook["notice"].is_string()).count(), 2, "one notice per request while untrusted");
         assert_eq!(*prompts.lock().unwrap(), 0);
         assert!(crate::gates::describe("hook", &hooks.iter().find(|hook| hook["passed"] == false).unwrap().clone()).unwrap().contains("failed with exit code 3"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_stops_a_slow_start_hook() {
+        use crate::policy_file::{self, POLICY_FILE};
+        let (project, mut saved, tools, events, _, _) = unattended_project("slow-hook").await;
+        let rules = r#"{"version":1,"hooks":{"run_start":[{"command":"sleep 30"}],"run_end":[{"command":"echo end >> end.log"}]}}"#;
+        std::fs::write(project.join(POLICY_FILE), rules).unwrap();
+        policy_file::trust(&project, rules).unwrap();
+        let (cancel, cancellation) = watch::channel(false);
+        tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_millis(500)).await; let _ = cancel.send(true); });
+        let provider = Scripted::new(vec![]);
+        let started = std::time::Instant::now();
+        let stopped = saved.run(&provider, tools.clone(), "test", "anything", &AgentConfig::default(), RunChannels { events: events.clone(), cancellation }).await;
+        assert!(format!("{:#}", stopped.unwrap_err()).contains("cancelled by user"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(provider.requests.lock().unwrap().is_empty());
+        let state = saved.store.load(saved.id).await.unwrap();
+        assert!(!state.active);
+        assert!(state.events.iter().any(|e|matches!(e,SessionEvent::Custom{key,payload} if key=="run_outcome" && payload["outcome"]=="cancelled")));
     }
 
     #[tokio::test]

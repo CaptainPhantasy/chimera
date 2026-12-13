@@ -313,6 +313,15 @@ fn sandboxed_command(
             linux::Guard::ReadOnly => {}
         }
     }
+    // A linked Git worktree keeps its metadata in the main checkout's `.git`.
+    // It is shown read-only so Git works, without the rest of that checkout.
+    for metadata in linux::worktree_git_dirs(root) {
+        push(&[
+            "--ro-bind".as_ref(),
+            metadata.as_os_str(),
+            metadata.as_os_str(),
+        ]);
+    }
     // The rules a command runs under are not the command's to change.
     let policy_file = root.join(crate::POLICY_FILE);
     if writable && std::fs::symlink_metadata(&policy_file).is_ok_and(|entry| entry.is_file()) {
@@ -434,6 +443,7 @@ mod linux {
     /// Links are never followed, so nothing outside the project is examined.
     pub(super) fn guarded_paths(root: &Path) -> anyhow::Result<Vec<Guarded>> {
         let mut found = Vec::new();
+        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut pending = vec![root.to_path_buf()];
         let mut seen = 0usize;
         while let Some(dir) = pending.pop() {
@@ -450,6 +460,18 @@ mod linux {
                 );
                 let kind = entry.file_type()?;
                 if kind.is_symlink() {
+                    // A protected name that links elsewhere in the project
+                    // would leave its target open. Links that lead outside
+                    // the project, or nowhere, reach nothing in the sandbox.
+                    if guard_for(&entry.file_name()).is_some() {
+                        let path = entry.path();
+                        if std::fs::canonicalize(&path).is_ok_and(|target| target.starts_with(&canonical_root)) {
+                            anyhow::bail!(
+                                "{} is a protected name but is a link to another place in the project, which the sandbox cannot protect; no command was started. Replace the link with the file or folder itself.",
+                                path.display()
+                            );
+                        }
+                    }
                     continue;
                 }
                 let path = entry.path();
@@ -490,6 +512,36 @@ mod linux {
     }
 
     /// Namespaces and the read-only system folders shared by every command.
+    /// For a linked worktree (`.git` is a file naming its Git folder), that
+    /// folder and the shared Git folder it names, when they lie outside `root`.
+    pub(super) fn worktree_git_dirs(root: &Path) -> Vec<PathBuf> {
+        let marker = root.join(".git");
+        if !std::fs::symlink_metadata(&marker).is_ok_and(|entry| entry.is_file()) {
+            return Vec::new();
+        }
+        let Some(git_dir) = std::fs::read_to_string(&marker).ok().and_then(|text| {
+            let named = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+            std::fs::canonicalize(root.join(named)).ok()
+        }) else {
+            return Vec::new();
+        };
+        let common = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .and_then(|text| std::fs::canonicalize(git_dir.join(text.trim())).ok());
+        // The shared folder holds the worktree's own folder, so it is enough alone.
+        [Some(git_dir), common]
+            .into_iter()
+            .flatten()
+            .filter(|dir| dir.is_dir() && !dir.starts_with(root))
+            .fold(Vec::new(), |mut dirs: Vec<PathBuf>, dir| {
+                dirs.retain(|kept| !kept.starts_with(&dir));
+                if !dirs.iter().any(|kept| dir.starts_with(kept)) {
+                    dirs.push(dir);
+                }
+                dirs
+            })
+    }
+
     pub(super) fn base_arguments() -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--unshare-all",
@@ -666,6 +718,39 @@ mod linux {
                 ]
             );
             let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn a_protected_name_linking_inside_the_project_stops_the_command() {
+            let root =
+                std::env::temp_dir().join(format!("chimera-guard-link-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("secrets")).unwrap();
+            std::fs::write(root.join("secrets/values"), "token").unwrap();
+            std::os::unix::fs::symlink(root.join("secrets/values"), root.join(".env")).unwrap();
+            let error = guarded_paths(&root).unwrap_err().to_string();
+            assert!(error.contains("is a protected name but is a link"), "{error}");
+            // A link that leads out of the project reaches nothing in the sandbox.
+            std::fs::remove_file(root.join(".env")).unwrap();
+            std::os::unix::fs::symlink("/etc/hostname", root.join(".env")).unwrap();
+            assert!(guarded_paths(&root).unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn a_linked_worktree_gets_its_git_folders_and_a_checkout_gets_none() {
+            let base =
+                std::env::temp_dir().join(format!("chimera-worktree-{}", uuid::Uuid::new_v4()));
+            let main_git = base.join("main/.git");
+            let own = main_git.join("worktrees/world");
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join("commondir"), "../..\n").unwrap();
+            let world = base.join("main/.chimera/worlds/world");
+            std::fs::create_dir_all(&world).unwrap();
+            std::fs::write(world.join(".git"), format!("gitdir: {}\n", own.display())).unwrap();
+            let main_git = std::fs::canonicalize(main_git).unwrap();
+            assert_eq!(worktree_git_dirs(&world), vec![main_git]);
+            assert!(worktree_git_dirs(&base.join("main")).is_empty());
+            let _ = std::fs::remove_dir_all(base);
         }
     }
 }

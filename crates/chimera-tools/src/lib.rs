@@ -104,6 +104,11 @@ pub trait ToolRouter: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("unknown tool: {}", req.tool))?;
         Ok(!descriptor.read_only)
     }
+    /// Whether a person must decide this call, whatever the project's
+    /// autonomy level (for example, a specialist leashed to every action).
+    async fn requires_person(&self, _req: &ToolCall) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Grant one short-lived approval bound to the complete call and caller.
     async fn approve_once(&self, _req: &ToolCall) -> anyhow::Result<()> {
         anyhow::bail!("this router does not support approvals")
@@ -385,7 +390,8 @@ fn resolve_path(p: &str, repo_root: &Option<PathBuf>) -> anyhow::Result<PathBuf>
     Ok(checked)
 }
 
-fn is_private(name: &str) -> bool {
+/// Names of entries the agent may never read or change, wherever they are.
+pub fn is_private(name: &str) -> bool {
     matches!(
         name,
         ".git" | ".chimera" | ".ssh" | ".aws" | ".codex" | ".supercache" | ".agents"

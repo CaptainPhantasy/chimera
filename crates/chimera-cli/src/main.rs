@@ -613,8 +613,15 @@ fn output(format: OutputFormat, value: Value, human: impl AsRef<str>) -> Result<
 fn policy(profile: Option<&str>, plan: bool) -> Result<chimera_tools::ToolPolicy> {
     anyhow::ensure!(matches!(profile, None | Some("supervised") | Some("read-only")),
         "unknown policy. Choose supervised or read-only with --profile");
-    let saved=chimera_core::approval::PolicyStore::new(workspace_root()).effective()?;
-    Ok(if plan || profile == Some("read-only") || saved.read_only { chimera_tools::ToolPolicy::read_only() }
+    // An unreadable policy file must not lock out the commands that stop or
+    // narrow work (world pause, deny, autonomy set none). Tools fall back to
+    // read-only here, and every agent action still refuses to run until the
+    // file is fixed, because each call reads it again.
+    let read_only=match chimera_core::approval::PolicyStore::new(workspace_root()).effective() {
+        Ok(saved)=>saved.read_only,
+        Err(_)=>true,
+    };
+    Ok(if plan || profile == Some("read-only") || read_only { chimera_tools::ToolPolicy::read_only() }
        else { chimera_tools::ToolPolicy::supervised() })
 }
 
@@ -1026,7 +1033,7 @@ async fn dispatch_with_options(cmd: Command, format: OutputFormat, profile: Opti
                     lines.join("\n")
                 }
             };
-            output(format, json!({"saved":saved,"effective":now,"effective_read_only":effective.read_only,"writes_require_exact_approval":rules.as_ref().is_none_or(|loaded|!loaded.trusted || loaded.file.allow_rules().count()==0),"network":false,
+            output(format, json!({"saved":saved,"effective":now,"effective_read_only":effective.read_only,"writes_require_exact_approval":!chimera_core::approval::runs_without_review(&now.autonomy,"write_file") && rules.as_ref().is_none_or(|loaded|!loaded.trusted || loaded.file.allow_rules().count()==0),"network":false,
                 "policy_file":rules.as_ref().map(|loaded|json!({"name":POLICY_FILE,"trusted":loaded.trusted,"rules":loaded.file.rules,"gates":loaded.file.gates,"hooks":loaded.file.hooks,"read_only":loaded.file.read_only,"review":loaded.file.review,"disabled_tools":loaded.file.disabled_tools}))}),
                 format!("Read only: {}. Autonomy: {}. Disabled tools: {}. {}\n{file_text}",effective.read_only,now.autonomy,now.disabled_tools.iter().cloned().collect::<Vec<_>>().join(", "),match now.autonomy.as_str() {
                     "edits"=>"File changes in the project run without asking; commands need exact approval unless a trusted allow rule covers them.",

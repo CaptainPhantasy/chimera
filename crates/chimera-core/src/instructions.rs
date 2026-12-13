@@ -151,8 +151,12 @@ async fn read_one(root: &Path, name: &str, budget: usize) -> Result<Option<(Stri
     let resolved = tokio::fs::canonicalize(&path)
         .await
         .map_err(|_| "it could not be resolved".to_string())?;
-    if !resolved.starts_with(root) {
+    let Ok(inside) = resolved.strip_prefix(root) else {
         return Err("it links outside the project".into());
+    };
+    // Nor to a protected place, such as `.env` or `.git`, that the tools refuse to read.
+    if inside.components().any(|part| chimera_tools::is_private(&part.as_os_str().to_string_lossy())) {
+        return Err("it links to a protected file".into());
     }
     let metadata = tokio::fs::metadata(&resolved)
         .await

@@ -215,8 +215,8 @@ impl HookRunner {
         // A guard that cannot be trusted to run must not be silently skipped.
         anyhow::ensure!(loaded.trusted,
             "a before_tool hook in {POLICY_FILE} guards this action, but the file is not trusted, so the hook cannot run. Run `chimera policy trust` to review and trust it.");
-        if !self.ready(loaded).await {
-            return Ok(());
+        if let Some(reason) = self.commands.unavailable().await {
+            anyhow::bail!("a before_tool hook in {POLICY_FILE} guards this action, but hooks cannot run ({reason}), so the action was not taken");
         }
         for (index, hook) in covering {
             let about = json!({"tool": call.tool});

@@ -895,6 +895,10 @@ impl ToolRouter for ScopedRouter {
         Ok(m.approval_mode == ApprovalMode::EveryAction
             || self.tools.approval_required(call).await?)
     }
+    async fn requires_person(&self, call: &ToolCall) -> Result<bool> {
+        let (_, m) = self.check(call)?;
+        Ok(m.approval_mode == ApprovalMode::EveryAction)
+    }
     async fn approve_once(&self, call: &ToolCall) -> Result<()> {
         self.check(call)?;
         self.approvals

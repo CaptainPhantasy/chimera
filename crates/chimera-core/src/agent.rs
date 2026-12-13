@@ -318,9 +318,7 @@ where
     let mut consecutive_failures = 0usize;
     let mut gate_attempts = 0usize;
     let mut steps = Vec::new();
-    let mut total_prompt_tokens = 0u64;
-    let mut total_completion_tokens = 0u64;
-    let mut usage_available = true;
+    let mut spent = Spent { prompt: 0, completion: 0, available: true };
     let mut final_answer = None;
     let mut error = None;
     let mut iteration = 0usize;
@@ -333,7 +331,7 @@ where
         // Keep the conversation inside the model's limit. Every step is reported;
         // nothing is discarded silently.
         if limits.mode != CompactionMode::Off && compaction::over(&messages, &limits.budget(), 0) {
-            if let Err(problem) = compact_now(provider, model, &mut messages, &limits, "the conversation was near the context limit", stream_callback).await {
+            if let Err(problem) = compact_now(provider, model, &mut messages, &limits, "the conversation was near the context limit", stream_callback, &mut spent).await {
                 error = Some(format!("{problem:#}; nothing was summarized"));
                 break DoneReason::Error;
             }
@@ -396,8 +394,8 @@ where
                         }
                         round_usage_available = true;
                         round_prompt_tokens = Some(usage.prompt_tokens);
-                        match (total_prompt_tokens.checked_add(usage.prompt_tokens), total_completion_tokens.checked_add(usage.completion_tokens)) {
-                            (Some(prompt), Some(completion)) => { total_prompt_tokens = prompt; total_completion_tokens = completion; }
+                        match (spent.prompt.checked_add(usage.prompt_tokens), spent.completion.checked_add(usage.completion_tokens)) {
+                            (Some(prompt), Some(completion)) => { spent.prompt = prompt; spent.completion = completion; }
                             _ => { stream_error = Some("provider token counts overflowed".into()); round_usage_available = false; }
                         }
                     }
@@ -414,8 +412,8 @@ where
                 result = &mut stream => result,
             }
         };
-        usage_available &= round_usage_available;
-        stream_callback("tokens".into(), serde_json::json!({"prompt": total_prompt_tokens, "completion": total_completion_tokens, "available": usage_available}));
+        spent.available &= round_usage_available;
+        stream_callback("tokens".into(), serde_json::json!({"prompt": spent.prompt, "completion": spent.completion, "available": spent.available}));
         if let Err(problem) = streamed { stream_error = Some(problem.to_string()); }
         if !saw_done && stream_error.is_none() { stream_error = Some("provider stream ended without completion".into()); }
         let response = CompletionResponse {
@@ -445,7 +443,7 @@ where
                 // Whatever the estimate said, this many bytes did not fit.
                 limits.cap_bytes = Some(request_bytes.saturating_sub(limits.overhead_bytes) / 10 * 7);
                 stream_callback("context".into(), limits.describe());
-                match compact_now(provider, model, &mut messages, &limits, "the model service refused the request as too long", stream_callback).await {
+                match compact_now(provider, model, &mut messages, &limits, "the model service refused the request as too long", stream_callback, &mut spent).await {
                     Ok(true) => continue 'run,
                     Ok(false) => {}
                     Err(failed) => {
@@ -470,7 +468,7 @@ where
         steps.push(AgentStep::Model { content: response.content.clone(), tool_calls: recorded.clone(), finish_reason: response.finish_reason.clone() });
         let reply = Message::assistant_with_tools(response.content.clone(), response.tool_calls.clone());
         let mut appended = append_bounded_message(&mut messages, reply.clone());
-        if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "the model's reply did not fit", stream_callback).await, Ok(true)) {
+        if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "the model's reply did not fit", stream_callback, &mut spent).await, Ok(true)) {
             appended = append_bounded_message(&mut messages, reply);
         }
         if !appended {
@@ -552,7 +550,7 @@ where
                 }
             }
             let mut appended = append_bounded_message(&mut messages, Message::tool_result(&call.id, &text));
-            if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "a tool result did not fit", stream_callback).await, Ok(true)) {
+            if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "a tool result did not fit", stream_callback, &mut spent).await, Ok(true)) {
                 appended = append_bounded_message(&mut messages, Message::tool_result(&call.id, &text));
             }
             if !appended {
@@ -589,20 +587,33 @@ where
     steps.push(AgentStep::Done { reason: done_reason.clone(), iterations: iteration });
     if let Some(problem) = &error { stream_callback("error".into(), serde_json::Value::String(problem.clone())); }
     Ok(AgentRunResult { final_answer, steps, done_reason, iterations: iteration,
-        total_prompt_tokens, total_completion_tokens, usage_available: usage_available && iteration > 0, messages, error })
+        total_prompt_tokens: spent.prompt, total_completion_tokens: spent.completion, usage_available: spent.available && iteration > 0, messages, error })
 }
+
+/// Tokens used by the run so far, and whether every request reported them.
+struct Spent { prompt: u64, completion: u64, available: bool }
 
 /// Compact the conversation and report each step. The reports go out before
 /// the new conversation does, so the caller can still save the old one when a
 /// step calls for it. Returns whether anything changed.
 async fn compact_now<F>(
     provider: &dyn LlmProvider, model: &str, messages: &mut Vec<Message>,
-    limits: &compaction::Limits, reason: &str, stream_callback: &mut F,
+    limits: &compaction::Limits, reason: &str, stream_callback: &mut F, spent: &mut Spent,
 ) -> anyhow::Result<bool>
 where
     F: FnMut(String, serde_json::Value) + Send,
 {
     let (reports, failed) = compaction::make_room(provider, model, messages, limits, reason).await;
+    // A summary is a model request of its own, so its tokens count toward the run.
+    for report in reports.iter().filter(|report| report.stage == "summary") {
+        match &report.usage {
+            Some(usage) => match (spent.prompt.checked_add(usage.prompt), spent.completion.checked_add(usage.completion)) {
+                (Some(prompt), Some(completion)) => { spent.prompt = prompt; spent.completion = completion; }
+                _ => spent.available = false,
+            },
+            None => spent.available = false,
+        }
+    }
     // Steps taken before a failure changed the conversation, so they are reported too.
     for report in &reports {
         info!(stage = %report.stage, before = report.before_bytes, after = report.after_bytes, "context compacted");
@@ -1284,9 +1295,12 @@ mod tests {
         fail_summary: bool,
         requests: std::sync::Mutex<Vec<(usize, bool)>>,
         summaries: std::sync::atomic::AtomicUsize,
+        /// Report token counts. Small made-up counts also teach the loop a
+        /// bytes-per-token ratio, so only the token test turns this on.
+        usage: bool,
     }
     impl LongWork {
-        fn new(rounds: usize) -> Self { Self { rounds, refuse_over: None, window: None, fail_summary: false, requests: Default::default(), summaries: Default::default() } }
+        fn new(rounds: usize) -> Self { Self { rounds, refuse_over: None, window: None, fail_summary: false, usage: false, requests: Default::default(), summaries: Default::default() } }
     }
     #[async_trait]
     impl LlmProvider for LongWork {
@@ -1297,7 +1311,8 @@ mod tests {
             if request.tools.is_empty() && request.messages[0].content.as_deref().is_some_and(|text| text.starts_with("You are writing a handover note")) {
                 self.summaries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if self.fail_summary { return Err(LlmError::Provider { status: 503, body: "busy".into() }); }
-                return Ok(CompletionResponse { content: Some("Goal: finish the long job. Steps so far succeeded.".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });
+                return Ok(CompletionResponse { content: Some("Goal: finish the long job. Steps so far succeeded.".into()), tool_calls: vec![], finish_reason: Some("stop".into()),
+                    usage: self.usage.then(|| Usage { prompt_tokens: 100, completion_tokens: 7, total_tokens: 107 }) });
             }
             let refused = self.refuse_over.is_some_and(|limit| bytes > limit);
             let mut requests = self.requests.lock().unwrap();
@@ -1309,7 +1324,7 @@ mod tests {
             if accepted > self.rounds {
                 return Ok(CompletionResponse { content: Some("all done".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });
             }
-            Ok(CompletionResponse { content: None, finish_reason: Some("tool_calls".into()), usage: None,
+            Ok(CompletionResponse { content: None, finish_reason: Some("tool_calls".into()), usage: self.usage.then(|| Usage { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 }),
                 tool_calls: vec![ToolCall { id: format!("call-{accepted}"), kind: "function".into(), function: chimera_llm::FunctionCall { name: "read_file".into(), arguments: r#"{"path":"big.txt"}"#.into() } }] })
         }
     }
@@ -1374,6 +1389,14 @@ mod tests {
         assert_eq!(provider.summaries.load(std::sync::atomic::Ordering::SeqCst), count(&seen, "summary"));
         assert!(result.messages[1].content.as_deref().unwrap().contains("Goal: finish the long job."));
         assert!(result.messages.len() < 300);
+        // The summary requests are model requests too, and their tokens are counted.
+        let provider = LongWork { usage: true, ..LongWork::new(300) };
+        let (result, _) = long_run(&provider, 200, config.clone()).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer), "{:?}", result.error);
+        let summaries = provider.summaries.load(std::sync::atomic::Ordering::SeqCst) as u64;
+        assert!(summaries >= 1);
+        assert_eq!(result.total_completion_tokens, 300 + 7 * summaries);
+        assert_eq!(result.total_prompt_tokens, 300 * 10 + 100 * summaries);
 
         let provider = LongWork::new(300);
         let (_, seen) = long_run(&provider, 200, AgentConfig { compaction: CompactionMode::Trim, ..config }).await;

@@ -10,6 +10,10 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 - **Project instruction files.** A project's `AGENTS.md`, then its `CHIMERA.md`, is sent with every request, so the model follows your build steps and conventions. The files are read fresh for each request, are limited to 32 KiB together, and cannot grant permission. Chat and the ordinary terminal say what was loaded, and `agent.project_instructions: false` turns it off.
 - **Linux support.** Shell commands, command environments and the bash tool now work on Linux, inside a Bubblewrap sandbox with no network, its own process tree, none of your environment, and the same protected names as on macOS. If Bubblewrap is missing or cannot create a sandbox, no command is started. The [manual](docs/USER_MANUAL.md#linux) lists three places where the Linux sandbox is weaker than the macOS one.
 
+### Fixed
+
+- **Long requests no longer fail with "record exceeds 32 MiB limit".** Every step of a request saved a full copy of the conversation in the session record, so a request died after a few dozen tool calls. Only the latest copy is kept now; checkpoints still keep their own. In a measured run with 32 KB tool results, a request went from 31 tool calls to 125 before reaching the next limit, the 4 MiB conversation cap.
+
 ## [0.1.0-beta] - 2026-12-13
 
 The first tagged build. It targets macOS and is built from source with Rust 1.98. Everything below was checked against the code at this tag; the [user manual](docs/USER_MANUAL.md) and [commands sheet](docs/COMMANDS.md) describe each feature and its limits.

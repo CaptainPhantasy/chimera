@@ -234,8 +234,15 @@ impl SavedSession {
                 store.append_event(self.id, SessionEvent::Custom {
                     key: "messages".into(), payload: serde_json::to_value(&self.messages)?,
                 }).await?;
+                // The conversation is already saved above; a second copy of
+                // every message and tool output here would double the record.
                 store.append_event(self.id, SessionEvent::Custom {
-                    key: "run_result".into(), payload: serde_json::to_value(&result)?,
+                    key: "run_result".into(), payload: json!({
+                        "done_reason": result.done_reason, "iterations": result.iterations, "steps": result.steps.len(),
+                        "final_answer": result.final_answer, "error": result.error,
+                        "total_prompt_tokens": result.total_prompt_tokens, "total_completion_tokens": result.total_completion_tokens,
+                        "usage_available": result.usage_available,
+                    }),
                 }).await?;
                 checkpoint_edited_files(&store, self.id, &edited).await;
                 store.close(self.id, match result.done_reason {

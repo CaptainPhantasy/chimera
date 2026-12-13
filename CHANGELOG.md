@@ -1,44 +1,98 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to CHIMERA are recorded here. Versions follow the workspace version in `Cargo.toml`.
 
-## [0.3.0] - 2026-06-18
-### Added — Competitive terminal UI
-- chimera-tui: **complete rewrite** to a streaming chat-first interface competitive with top agentic coding tools.
-  - **Theme system** (`theme.rs`): curated dark/light palettes with semantic roles (brand, foreground hierarchy, background hierarchy, semantic, syntax highlight, borders). 24-bit RGB color design tokens. Reusable `Styles` API.
-  - **Streaming chat view** (`chat.rs`, `message.rs`): conversation stream with user/assistant/system/divider messages, word-wrapped rendering, streaming cursor indicator, tool-call cards with expand/collapse, status icons (✓/✗/⟳).
-  - **Tool-call inspector**: inline cards showing tool name, arguments, result, duration, and success/failure status. Tab to expand.
-  - **Status bar** (`status.rs`): live display of provider, model, mode, token usage (compact k/M format), iteration count, tool call count, estimated cost, session ID, running indicator.
-  - **Input bar** (`input.rs`): multi-line text editor with cursor movement (char/word/home/end), history navigation, backspace/delete, and slash-command autocomplete suggestions.
-  - **Help overlay** (`help.rs`): centered modal with keyboard shortcuts and slash-command reference. Toggle with `?`.
-  - **Main event loop** (`runner.rs`): full terminal lifecycle (raw mode, alt screen, frame budget polling), event-driven architecture via channels, agent-loop integration via `AgentUpdate` stream.
-  - **CLI integration**: new `chimera tui` subcommand and `chimera run --interactive` / `-i` flag.
+## [Unreleased]
 
-### Keyboard shortcuts
-- `Enter` submit · `Backspace/Delete` edit · `←→ Home End` cursor · `Alt+←→` word jump
-- `↑↓` scroll log · `PageUp/Down` fast scroll · `?` help · `Ctrl+L` theme toggle · `Ctrl+Space` clear · `Ctrl+C/q` quit
+Nothing yet.
 
-### Slash commands
-- `/help` `/run` `/model` `/tools` `/sessions` `/clear` `/theme` `/quit`
+## [0.1.0-beta] - 2026-12-13
 
-### Verified
-- `cargo test --workspace` — **199 tests pass, 0 failures** (+31 new TUI tests).
-- `cargo clippy` — 0 errors, 0 new warnings.
+The first tagged build. It targets macOS and is built from source with Rust 1.98. Everything below was checked against the code at this tag; the [user manual](docs/USER_MANUAL.md) and [commands sheet](docs/COMMANDS.md) describe each feature and its limits.
 
-## [0.2.0] - 2026-06-17
-### Added — Real harness implementation
-- chimera-llm: LLM provider abstraction with OpenAI-compatible streaming (works with OpenAI, Together, Groq, LM Studio, Ollama, Portkey). `LlmProvider` trait, `CompletionRequest`/`Response`, `StreamDelta`, `ToolCall`/`ToolDefinition`, `OpenAiCompatibleProvider`.
-- chimera-config: configuration resolution from env vars + `~/.chimera/config.json`. Provider name, base URL, API key, model, temperature, max_tokens, max_iterations.
-- chimera-core::agent: real LLM-driven agent loop (`run_agent_loop`). ReAct-style: prompt → tool calls → execute → feed back → repeat until final answer. Iteration cap, streaming callbacks, token accounting.
-- chimera-tools: `DefaultToolRouter` with 7 concrete tools: `read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep`, `git_status`. Respects .gitignore via the `ignore` crate.
-- chimera-session: `FileSessionStore` — JSON file persistence under `.chimera/sessions/`. Full create/append/snapshot/fork/load/list.
-- chimera-shell: `ProcessShellManager` — real subprocess execution via `sh -c`, worktree management via `git worktree`, transcript recording, read-only enforcement, timeout handling.
-- chimera-trace: `FileTraceSink` — JSONL trace persistence under `.chimera/traces/`. In-memory mirror + disk fallback.
-- chimera-cli: `run`/`plan`/`swarm` commands wired to the real agent loop with live streaming. `session list/fork`, `tool list/inspect/healthcheck`, `creature list`, `trace export` wired to concrete backends. Config gate for API key safety.
+### Chat
 
-### Verified
-- `cargo build --workspace` — clean, 0 errors.
-- `cargo test --workspace` — **168 tests pass, 0 failures** (up from 134 baseline; +34 new tests).
-- End-to-end agent loop verified against a live LLM (Ollama OpenAI-compatible endpoint): streaming output, final-answer termination, token accounting.
+- Streaming chat screen with dark and light themes, a status bar, scrollable help, and tool-call cards that expand and fold. The theme choice is remembered.
+- Slash-command suggestions that complete with Tab, and input history that survives restarts.
+- Persistent PLAN (read-only) and RUN modes, selected with `/plan` and `/run`.
+- Follow-ups sent during a running request are queued; `/queue` lists, edits and resumes them.
+- `/new` starts a fresh conversation. `/sessions` browses saved conversations, resumes one in place, and archives or restores them.
+- `/search` (Ctrl+F) finds text in current and archived output; `/load-older`, `/latest` and `/tools-view` page through earlier output.
+- `/editor` (Ctrl+G) composes the draft in your own editor.
+- Markdown and colored diffs in tool output. Mouse-wheel and Shift+arrow scrolling keep your reading place while text streams.
+- `/context` shows approximate context use against a limit you supply.
 
-## [0.1.0] - Unreleased (initial public release)
+### Models
+
+- Works with any service that accepts OpenAI-compatible chat requests, local or hosted.
+- `/connect` guides provider setup with presets for OpenAI, OpenRouter, Groq, LM Studio and Ollama, checks the connection, and saves it.
+- `/models` lists a service's models and saves a default; `/model NAME` changes the model for one chat.
+
+### Review, permissions and safety
+
+- Every file change and shell command needs approval of that exact action. Approvals expire after five minutes.
+- In chat, a waiting action opens a review panel with a before-and-after patch; refusing is the default choice.
+- `/diff` reviews staged, unstaged and untracked project changes without changing anything.
+- Pending actions can be approved or denied from another terminal in the same project. A notification reply can never approve an action.
+- Saved project policy: read-only or supervised, autonomy `none`, `low` or `medium`, and per-tool disable. `/permissions` shows and changes all of it in one panel.
+- Shell commands run in the macOS sandbox with no network, no inherited secrets and project-only file access. On other systems no command is started.
+- Edits are refused when the file changed after it was read.
+
+### Saved work and recovery
+
+- Conversations, approvals and recovery copies are saved under the project's `.chimera/` folder.
+- Each turn that edits files leaves an automatic snapshot; `/rewind` previews and restores one.
+- `session resume`, `fork`, `recover` and `export`; `replay`; manual `checkpoint` and `rollback`.
+
+### Memory, procedures and checks
+
+- Project facts the agent reads: `memory` commands, plus `/memory` and `/remember` in chat.
+- Saved procedures: `skill` commands, plus `/skills` in chat.
+- Named checks with `eval`, and saved traces with `trace`.
+
+### Teams and background work
+
+- Specialist teams with `swarm`, `pack` and `creature`, and saved command environments with `world` (local shell and Git worktrees).
+- Scheduled and file-watch jobs run by a local background service: `schedule`, `watch`, `up`, `down` and `jobs`, plus `/jobs` in chat. Interrupted jobs pause instead of repeating.
+
+### Optional connections
+
+- External tool programs over MCP standard input and output, from the command line and from `/mcp` in chat.
+- Scripted browser steps through Chrome and Puppeteer, Android emulator control, and reviewed notifications to a local inbox or a webhook.
+
+### Built-in tools
+
+`read_file`, `write_file`, `edit_file`, `bash`, `glob`, `grep` and `git_status`.
+
+### Quality
+
+- CI builds the app and runs strict Clippy and every workspace test on macOS and Linux.
+
+### Known limits
+
+- macOS only. There is no Linux or Windows sandbox yet, so shell commands are refused there.
+- A conversation stops at 4 MiB of saved text or 4,096 messages. Nothing is summarized.
+- Project instruction files such as `AGENTS.md` are not loaded.
+- There are no saved allow or deny rules, no hooks, and no unattended mode with declared permissions.
+- MCP servers reached over HTTP are not supported.
+- Cost is not estimated; the status bar shows "cost unavailable".
+- The screenshots in the documentation come from an earlier build.
+
+[docs/COMPETITIVE_GAPS.md](docs/COMPETITIVE_GAPS.md) compares this build with other terminal coding agents and lists the planned work.
+
+### Corrections to earlier versions of this file
+
+Earlier versions of this changelog listed releases 0.2.0 and 0.3.0, dated June 2026. Those were development milestones. No such versions were released, and the workspace version has been 0.1.0 throughout. Two claims from those entries were wrong and are withdrawn:
+
+- The status bar does not show an estimated cost.
+- The chat screen was described as "competitive with top agentic coding tools". The gap review linked above does not support that.
+
+### Development milestones before this tag
+
+| When | What landed |
+| --- | --- |
+| March 2026 | Workspace, domain types, command-line skeleton, and the shell, sandbox, browser, mobile, memory, eval and MCP crates. |
+| 17 June 2026 | The model-driven agent loop, the OpenAI-compatible provider, the seven built-in tools, saved sessions, process execution and saved traces. |
+| 18 June 2026 | The chat-first terminal screen. |
+| October 2026 | Startup repair and user guides; in-chat provider setup, model chooser, conversation chooser, procedures, rewind, permissions, memory, external tools, jobs and editor; readable tool output and persistent input history; the review panel, `/diff`, `/search`, `/queue`, `/new` and `/context`. |
+| 3 November 2026 | Session storage and connection lifecycle repairs, and ten workspace-safety review findings. |

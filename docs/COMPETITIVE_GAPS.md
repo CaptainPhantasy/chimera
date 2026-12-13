@@ -1,6 +1,6 @@
 # CHIMERA competitive gaps and modernization roadmap
 
-First reviewed 16 October 2026 against `main` at `5b1672f`. Re-checked 23 October 2026 against `main` at `3c7cbb6` (CHIMERA 0.1.0).
+First reviewed 16 October 2026 against `main` at `5b1672f`. Re-checked 23 October 2026 against `main` at `3c7cbb6`, and 13 December 2026 against `main` at `7190d99` (CHIMERA 0.1.0).
 
 This is a planning document. It lists the feature updates that keep CHIMERA from being competitive with current terminal coding agents. Nothing listed here is implemented by this document.
 
@@ -20,7 +20,17 @@ The 39 commits between `5b1672f` and `3c7cbb6` closed or narrowed several gaps. 
 | 17. Custom slash commands | Command line only | **Partly done:** `/skills NAME` runs saved procedures in chat; built-in commands complete on Tab | `crates/chimera-tui/src/skills.rs`, `crates/chimera-tui/src/input.rs:504` |
 | 24. Documentation claims | Three mismatches | **Worse:** the old mismatches remain and the command docs now miss new chat commands | See item 24 |
 
-Unchanged: items 1, 2, 5, 7, 9, 10, 11, 12, 13, 16, 18, 19, 20, 21, 22, 23 and 25. Tool results that look like a diff are now colored (`crates/chimera-tui/src/message.rs:270`), but approvals still show raw arguments, so item 10 stays open.
+Unchanged at that review: items 1, 2, 5, 7, 9, 10, 11, 12, 13, 16, 18, 19, 20, 21, 22, 23 and 25.
+
+### Changes found on 13 December 2026
+
+| Item | Now | Evidence |
+|---|---|---|
+| 10. Diff preview in approvals | **Done in chat:** a waiting action opens a review panel with a before-and-after patch, and refusing is the default. The ordinary terminal prompt still shows the tool and arguments. | `crates/chimera-tui/src/review.rs`, `crates/chimera-tui/src/runner.rs` (`RunEvent::Approval`) |
+| 6. Continue / new conversation | **Mostly done:** `/new` starts a fresh conversation in chat. There is still no `--continue` flag. | `crates/chimera-tui/src/runner.rs` (`"/new"`) |
+| 24. Documentation claims | **Done:** the commands sheet and manual cover every chat command, and the changelog was rewritten for 0.1.0-beta with the wrong claims withdrawn. | `docs/COMMANDS.md`, `docs/USER_MANUAL.md`, `CHANGELOG.md` |
+
+New since October and not on the original list: `/diff`, `/search`, `/queue`, `/context N`, persistent `/plan` and `/run` modes, and paged history. The full test suite now runs in CI on macOS and Linux.
 
 ## How this was assessed
 
@@ -33,18 +43,18 @@ Unchanged: items 1, 2, 5, 7, 9, 10, 11, 12, 13, 16, 18, 19, 20, 21, 22, 23 and 2
 
 ## Summary
 
-| # | Gap | Class | Priority | Status at `3c7cbb6` |
+| # | Gap | Class | Priority | Status at `7190d99` |
 |---|---|---|---|---|
 | 1 | Context compaction | Feature (caution) | P1 | Open |
 | 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Open |
 | 3 | Native providers and account sign-in | Feature | P2 | Partly done |
 | 4 | Persistent model selection | Determinism | P1 | Done |
 | 5 | Reasoning-effort control | Determinism | P1 | Open |
-| 6 | Continue / new conversation in chat | Feature | P1 | Partly done |
+| 6 | Continue / new conversation in chat | Feature | P1 | Mostly done |
 | 7 | Persistent allow/deny rules | Determinism | P0 | Open |
 | 8 | One unified permission mode | Determinism | P0 | Partly done |
 | 9 | Linux and Windows sandbox | Feature | P1 | Open |
-| 10 | Diff preview in approvals | Feature | P0 | Open |
+| 10 | Diff preview in approvals | Feature | P0 | Done in chat |
 | 11 | `@file` mentions with fuzzy search | Determinism | P1 | Open |
 | 12 | Image and screenshot input | Feature | P3 | Open |
 | 13 | Web fetch and search tools | Feature (caution) | P2 | Open |
@@ -58,7 +68,7 @@ Unchanged: items 1, 2, 5, 7, 9, 10, 11, 12, 13, 16, 18, 19, 20, 21, 22, 23 and 2
 | 21 | Single policy-as-code file | Determinism | P0 | Open |
 | 22 | Verification gates on completion | Determinism | P0 | Open |
 | 23 | Run manifest and reproducible replay | Determinism | P0 | Open |
-| 24 | Documentation claims match the build | Credibility | P0 | Open, wider |
+| 24 | Documentation claims match the build | Credibility | P0 | Done |
 | 25 | Public reproducibility and benchmark results | Credibility | P2 | Open |
 | 26–36 | Further gaps, not yet assessed in detail | — | — | 28 done; rest not assessed |
 
@@ -92,6 +102,7 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Needed:** A configurable effort or thinking-budget setting, passed through where the provider supports it and recorded in each run.
 
 ### 6. Continue / new conversation in chat
+- **Update, 13 December 2026:** `/new` now exists in chat. Only `chimera tui --continue` is still missing.
 - **CHIMERA (updated):** The `/sessions` picker lists saved conversations newest first, with title, date and preview, and resumes one in place (`crates/chimera-tui/src/sessions.rs`). There's still no `/new` in chat and no `--continue` flag, and the manual still says to leave and relaunch for a new conversation (`docs/USER_MANUAL.md:149`).
 - **Competitors:** Claude Code has `claude -c`, `claude -r`, `/resume` and `/clear`. Codex has `codex resume --last` and `/new`.
 - **Still needed:** `/new` inside chat and `chimera tui --continue`.
@@ -112,6 +123,7 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 - **Needed:** A Linux sandbox using Landlock or Bubblewrap, then Windows. Keep failing closed where no sandbox is available.
 
 ### 10. Diff preview in approvals
+- **Update, 13 December 2026:** done in chat. A waiting action opens a review panel with a before-and-after patch (`crates/chimera-tui/src/review.rs`). The ordinary terminal prompt still shows the tool and arguments.
 - **CHIMERA:** The approval notice still shows the tool name and raw arguments (`crates/chimera-tui/src/runner.rs:700`). Since the first review, tool *results* that look like a unified diff are colored (`crates/chimera-tui/src/message.rs:270`), but nothing builds a diff of a proposed edit before approval.
 - **Competitors:** Claude Code and Codex show a colored diff before approval, and Claude Code can open it in the IDE for editing. Aider works differently: it applies and auto-commits edits by default, then offers `/diff` and `/undo` for review and rollback (https://aider.chat/docs/git.html) — post-edit review, not an approval boundary.
 - **Needed:** A unified diff for `write_file` and `edit_file` in both the chat and terminal review prompts.
@@ -180,6 +192,8 @@ A run can't report success until its named `eval` checks pass (`chimera eval` al
 Each run writes a manifest: model, sampling settings, system-prompt and instruction-file hashes, policy hash, tool versions, and every tool call with its result. `replay` can then re-execute it and report where results differ, instead of only displaying the saved conversation.
 
 ### 24. Documentation claims match the build
+**Update, 13 December 2026:** fixed. The commands sheet and manual cover every chat command, and the changelog was rewritten for 0.1.0-beta. The findings below are kept as the record of what was wrong.
+
 Still true at `3c7cbb6` (`CHANGELOG.md` hasn't changed since the first review):
 - `CHANGELOG.md` lists "estimated cost" in the status bar, but the status bar always shows "cost unavailable" (`crates/chimera-tui/src/status.rs:61`), and the manual says the app does not estimate cost.
 - `CHANGELOG.md` describes releases 0.2.0 and 0.3.0, but the workspace version and README say 0.1.0 (`Cargo.toml`, `README.md`).
@@ -243,7 +257,7 @@ Updated 23 October 2026. Items marked done are removed; partly done items keep o
 
 | Step | Items | Why |
 |---|---|---|
-| 1 | 24, 2, 10 | The command docs now miss seven chat commands; fix that first, then the two small daily-use gaps |
+| 1 | 2 | Items 24 and 10 are done; project instruction files are the remaining small daily-use gap |
 | 2 | 21, 7, 8 | Biggest combined safety and usability gain; `/permissions` is a ready home for the rules |
 | 3 | 16, 14 (remaining) | The core enforced guarantees; rewind already covers most of 14 |
 | 4 | 22, 23, 20 | The position no competitor holds |

@@ -154,16 +154,38 @@ impl SavedSession {
         store.append_event(self.id, SessionEvent::Custom {
             key: "messages".into(), payload: serde_json::to_value(initial)?,
         }).await?;
-        // Serialize progress writes off the executor. A bounded queue stops
-        // generation if storage falls behind instead of growing without limit.
-        let (progress, mut pending_progress) = mpsc::channel::<SessionEvent>(16);
+        // Serialize progress writes off the executor, in the order they happened.
+        // A newer conversation snapshot replaces one still waiting, so the queue
+        // stays short; if it grows anyway, generation stops instead of memory.
+        let progress = Arc::new(ProgressQueue::default());
+        let pending_progress = progress.clone();
         let progress_store = store.clone();
         let progress_session = self.id;
         let progress_failure = failure.clone();
         let progress_stop = stop.clone();
         let mut progress_writer = ProgressWriter(tokio::spawn(async move {
-            while let Some(event) = pending_progress.recv().await {
+            while let Some(pending) = pending_progress.next().await {
                 let store = progress_store.clone();
+                let event = match pending {
+                    Progress::Snapshot(payload) => SessionEvent::Custom { key: "messages".into(), payload },
+                    // Every step is logged. Shortened tool output is already in this record
+                    // under its tool call. A summary replaces messages kept nowhere else, so a
+                    // restore point is saved first; writes are in order, so the record still
+                    // holds the conversation as it was before the summary.
+                    Progress::Compaction(mut report) => {
+                        if report["stage"] == "summary" {
+                            match store.checkpoint_with_files(progress_session, &[]).await {
+                                Ok(checkpoint) => report["checkpoint"] = json!(checkpoint),
+                                Err(error) => {
+                                    *progress_failure.lock().unwrap() = Some(format!("could not save the conversation before compacting it: {error:#}"));
+                                    progress_stop.notify_one();
+                                    break;
+                                }
+                            }
+                        }
+                        SessionEvent::Custom { key: "compaction".into(), payload: report }
+                    }
+                };
                 // The in-flight write retains the lease even if the enclosing
                 // run is dropped, preventing a later run from overtaking it.
                 let saved = tokio::task::spawn_blocking(move || {
@@ -183,9 +205,7 @@ impl SavedSession {
                         Ok(messages) => {
                             *latest.lock().unwrap() = messages;
                             partial.lock().unwrap().clear();
-                            if let Err(error) = progress.try_send(SessionEvent::Custom {
-                                key: "messages".into(), payload: value,
-                            }) {
+                            if let Err(error) = progress.push(Progress::Snapshot(value)) {
                                 *failure.lock().unwrap() = Some(format!("could not save progress: {error:#}"));
                                 stop.notify_one();
                             }
@@ -196,6 +216,13 @@ impl SavedSession {
                         }
                     }
                     return;
+                }
+                if kind == "compaction" {
+                    if let Err(error) = progress.push(Progress::Compaction(value.clone())) {
+                        *failure.lock().unwrap() = Some(format!("could not save progress: {error:#}"));
+                        stop.notify_one();
+                        return;
+                    }
                 }
                 if kind == "text" {
                     let mut text = partial.lock().unwrap();
@@ -223,7 +250,7 @@ impl SavedSession {
         };
         // No old progress may land after final messages/outcome or after the
         // run lease is released. Drain in submission order, including cancel.
-        drop(progress);
+        progress.close();
         (&mut progress_writer.0).await.context("progress storage worker failed")?;
         let outcome = if let Some(error) = failure.lock().unwrap().clone() {
             Err(anyhow::anyhow!(error))
@@ -267,6 +294,61 @@ impl SavedSession {
                 store.close(self.id, if *cancellation.borrow() { "cancelled" } else { "failed" }).await?;
                 Err(error)
             }
+        }
+    }
+}
+
+/// One thing for the progress writer to save, in the order it happened.
+enum Progress {
+    /// The whole conversation as it stands.
+    Snapshot(Value),
+    /// A compaction report; the writer saves a restore point before logging it.
+    Compaction(Value),
+}
+
+/// What is waiting to be saved. Order is kept. Only the newest of several
+/// conversation snapshots in a row is kept, because only the newest is read.
+#[derive(Default)]
+struct ProgressQueue {
+    items: Mutex<std::collections::VecDeque<Progress>>,
+    closed: std::sync::atomic::AtomicBool,
+    wake: Notify,
+}
+
+impl ProgressQueue {
+    const LIMIT: usize = 64;
+
+    fn push(&self, item: Progress) -> std::result::Result<(), &'static str> {
+        let mut items = self.items.lock().unwrap();
+        let replaces_last = matches!((items.back(), &item), (Some(Progress::Snapshot(_)), Progress::Snapshot(_)));
+        if replaces_last {
+            *items.back_mut().unwrap() = item;
+        } else if items.len() >= Self::LIMIT {
+            return Err("storage fell too far behind");
+        } else {
+            items.push_back(item);
+        }
+        drop(items);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// No more items will come; the writer finishes what is waiting and stops.
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    async fn next(&self) -> Option<Progress> {
+        loop {
+            if let Some(item) = self.items.lock().unwrap().pop_front() {
+                return Some(item);
+            }
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                // An item pushed just before closing must still be saved.
+                return self.items.lock().unwrap().pop_front();
+            }
+            self.wake.notified().await;
         }
     }
 }
@@ -850,5 +932,83 @@ mod tests {
         let decisions=tokio::spawn(async move {let mut count=0;while let Some(event)=receive.recv().await {if let RunEvent::Approval{call,answer,..}=event {assert_eq!(call.tool,"write_file");count+=1;answer.send(false).unwrap();}}count});
         let result=saved.run(&SuggestWrite,tools,"test","deny write",&AgentConfig::default(),RunChannels { events, cancellation: cancelled }).await.unwrap();
         assert!(matches!(result.done_reason,agent::DoneReason::Error));assert_eq!(decisions.await.unwrap(),1);assert!(!project.join("forbidden.txt").exists());
+    }
+
+    /// Reads the same file until `rounds` reads are done, then answers. Writes summaries when asked.
+    struct ReadManyTimes { rounds: usize, done: std::sync::atomic::AtomicUsize }
+    #[async_trait::async_trait]
+    impl LlmProvider for ReadManyTimes {
+        fn name(&self) -> &str { "controlled-long-work" }
+        async fn complete(&self, request: &CompletionRequest) -> std::result::Result<CompletionResponse,LlmError> {
+            if request.tools.is_empty() { return Ok(CompletionResponse { content: Some("Goal: read the file many times. Every read so far worked.".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None }); }
+            let round = self.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if round >= self.rounds { return Ok(CompletionResponse { content: Some("finished".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None }); }
+            Ok(CompletionResponse { content: None, finish_reason: Some("tool_calls".into()), usage: None, tool_calls: vec![chimera_llm::ToolCall { id: format!("read-{round}"), kind: "function".into(),
+                function: chimera_llm::FunctionCall { name: "read_file".into(), arguments: r#"{"path":"big.txt"}"#.into() } }] })
+        }
+    }
+    /// One long request in a 10,000-token window. Returns the session, what the screen was told, and what the record logged.
+    async fn long_request(root: &std::path::Path, file_lines: usize, rounds: usize) -> (SavedSession, Vec<Value>, Vec<Value>) {
+        std::fs::write(root.join("big.txt"), "line of project text\n".repeat(file_lines)).unwrap();
+        let tools = Arc::new(chimera_tools::DefaultToolRouter::new(Some(root.to_path_buf())));
+        let mut saved = SavedSession::create(root.to_path_buf(), "read it many times").await.unwrap();
+        let (events, mut receive) = event_channel();
+        let (_cancel, cancelled) = watch::channel(false);
+        let config = AgentConfig { max_iterations: 400, max_tokens: Some(2_000), context_window: Some(10_000), project_instructions: false, ..Default::default() };
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let collected = shown.clone();
+        let reader = tokio::spawn(async move { while let Some(event) = receive.recv().await { if let RunEvent::Update { kind, value } = event { if kind == "compaction" { collected.lock().unwrap().push(value); } } } });
+        let result = saved.run(&ReadManyTimes { rounds, done: Default::default() }, tools, "test", "read it many times", &config, RunChannels { events, cancellation: cancelled }).await.unwrap();
+        assert!(matches!(result.done_reason, agent::DoneReason::FinalAnswer), "{:?}", result.error);
+        reader.await.unwrap();
+        let state = saved.store.load(saved.id).await.unwrap();
+        let logged = state.events.iter().filter_map(|event| match event {
+            SessionEvent::Custom { key, payload } if key == "compaction" => Some(payload.clone()), _ => None }).collect();
+        let shown = shown.lock().unwrap().clone();
+        (saved, shown, logged)
+    }
+
+    #[tokio::test]
+    async fn shortened_tool_output_is_logged_and_stays_in_the_session_record() {
+        let root = root();
+        // Twenty 4 KB results cannot all stay in a 10,000-token window.
+        let (saved, shown, logged) = long_request(&root, 200, 20).await;
+        assert!(!logged.is_empty());
+        // The screen and the record were told the same steps, in the same order.
+        assert_eq!(logged.len(), shown.len());
+        assert!(crate::compaction::describe(&shown[0]).unwrap().starts_with("Context compacted: shortened"));
+        assert!(logged.iter().all(|step| step["stage"] == "trim" && step.get("checkpoint").is_none()));
+        assert!(logged[0]["after_bytes"].as_u64() < logged[0]["before_bytes"].as_u64());
+        let trimmed = saved.messages.iter().filter(|message| message.content.as_deref().is_some_and(|text| text.starts_with("[CHIMERA trimmed this tool result"))).count();
+        assert!(trimmed > 0);
+        // Nothing was lost: the record still has every result in full.
+        let state = saved.store.load(saved.id).await.unwrap();
+        let kept = state.events.iter().filter(|event| matches!(event, SessionEvent::Custom { key, payload } if key == "tool_result" && payload["result"]["output"].to_string().len() > 4_000)).count();
+        assert_eq!(kept, 20);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_summary_is_logged_with_a_restore_point_holding_the_full_conversation() {
+        let root = root();
+        // Results too small to shorten: only a summary can make room.
+        let (saved, _, logged) = long_request(&root, 2, 250).await;
+        let summary = logged.iter().find(|step| step["stage"] == "summary").expect("a summary step");
+        assert!(summary["summary"].as_str().unwrap().starts_with("Goal: read the file many times."));
+        assert!(saved.messages[1].content.as_deref().unwrap().contains("Goal: read the file many times."));
+        assert!(saved.messages[1].content.as_deref().unwrap().ends_with("word for word:\nread it many times"));
+        let checkpoint: Uuid = serde_json::from_value(summary["checkpoint"].clone()).unwrap();
+        let state = saved.store.load(saved.id).await.unwrap();
+        assert!(state.checkpoints.contains(&checkpoint));
+        // Going back to the restore point returns exactly the conversation the summary started from.
+        let (id, store) = (saved.id, saved.store.clone());
+        drop(saved);
+        store.restore_checkpoint(id, checkpoint, &[]).await.unwrap();
+        let restored = SavedSession::resume(root.clone(), id).await.unwrap();
+        assert!(restored.messages.iter().all(|message| !message.content.as_deref().unwrap_or("").starts_with("[Earlier conversation, summarized")));
+        assert_eq!(restored.messages.len() as u64, summary["before_messages"].as_u64().unwrap());
+        assert_eq!(crate::compaction::encoded_bytes(&restored.messages) as u64, summary["before_bytes"].as_u64().unwrap());
+        assert_eq!(restored.messages[1].content.as_deref(), Some("read it many times"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

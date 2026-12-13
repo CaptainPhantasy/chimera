@@ -224,6 +224,7 @@ impl Tui {
                 queued: 0,
                 context_tokens: 0,
                 context_window: None,
+                detected_window: None,
             },
             objective: objective.clone(),
             should_quit: false,
@@ -1254,6 +1255,7 @@ async fn run_screen(
     let mut jobs = crate::jobs::Jobs::default();
     let mut review = crate::review::GitReview::default();
     let mut instructions_shown = String::new();
+    let mut context_shown = String::new();
     let mut branch_checked = tokio::time::Instant::now();
     let restore = TerminalGuard::new();
     let mut terminal = init_terminal()?;
@@ -1318,6 +1320,17 @@ async fn run_screen(
                             "iteration" => tui.status.iteration = value.as_u64().or_else(|| value["n"].as_u64()).unwrap_or(0) as usize,
                             // Shown when it first applies and again only when it changes.
                             "policy" => tui.notice(&chimera_core::policy_file::describe_decision(&value)),
+                            "compaction" => if let Some(line) = chimera_core::compaction::describe(&value) {
+                                if value["stage"] != "result" { tui.status.context_tokens = value["after_bytes"].as_u64().unwrap_or(0) / 4; }
+                                tui.notice(&line);
+                            },
+                            // The limit in use: shown once, and again only if it changes.
+                            "context" => {
+                                tui.status.detected_window = value["window_tokens"].as_u64();
+                                if let Some(line) = chimera_core::compaction::describe_limit(&value) {
+                                    if context_shown != line { tui.notice(&line); context_shown = line; }
+                                }
+                            },
                             "instructions" => if let Some(line) = chimera_core::instructions::describe(&value) {
                                 if instructions_shown != line { tui.notice(&line); instructions_shown = line; }
                             },
@@ -1400,7 +1413,7 @@ async fn run_screen(
                                 match settings.load() {
                                     Ok(loaded) => {
                                         config = loaded;
-                                        if tui.status.model != config.provider.model { tui.status.context_window = None; }
+                                        if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
                                         tui.status.provider = config.provider.name.clone();
                                         tui.status.mode = if tui.plan_mode { "PLAN" } else { "RUN" }.into();
@@ -1502,7 +1515,7 @@ async fn run_screen(
                         match connections.action(&action, &values, &config, &mut tui.dialog).await {
                             Ok(Some(saved)) => {
                                 config = settings.accept(Ok(saved))?;
-                                if tui.status.model != config.provider.model { tui.status.context_window = None; }
+                                if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
                                 tui.status.provider = config.provider.name.clone();
                                 tui.status.mode = if tui.plan_mode { "PLAN" } else { "RUN" }.into();
@@ -1549,7 +1562,13 @@ async fn run_screen(
                         else if !argument.trim().is_empty() {
                             match argument.trim().parse::<u64>() { Ok(value) if value > 0 => tui.status.context_window = Some(value), _ => { tui.notice("Use /context TOKEN_LIMIT or /context unknown. The limit must come from your model's settings."); continue; } }
                         }
-                        tui.dialog = Some(crate::dialog::Dialog::text("Context budget", "Capacity is a per-chat user setting, never guessed from a model name. /context N sets the known model limit; /context unknown clears it.", format!("{}\nApproximate next-request context from encoded conversation bytes (4 bytes/token), not a tokenizer measurement. Tool schemas and project facts may add context. Treat headroom as an estimate.\nUse /new for fresh context.", tui.status.context_label()), vec![]));
+                        let source = match (tui.status.context_window, config.provider.context_window(), tui.status.detected_window) {
+                            (Some(_), _, _) => "Limit set for this chat with /context.",
+                            (None, Some(_), _) => "Limit saved for this model in settings (provider.context_windows).",
+                            (None, None, Some(_)) => "Limit reported by the model service, or learned when it refused a request as too long.",
+                            (None, None, None) => "Limit not known yet. CHIMERA asks the model service on the next request; if the service does not say, it learns the limit the first time a request is refused as too long.",
+                        };
+                        tui.dialog = Some(crate::dialog::Dialog::text("Context budget", "The limit comes from the model in use, never from a guess about its name. /context N sets it for this chat; /context unknown clears that.", format!("{}\n{source}\nNear the limit CHIMERA compacts the conversation itself (agent.compaction = {}): it shortens old tool output first, then replaces the oldest messages with a summary. Each step is shown here and logged. Shortened output stays in the session record, and the full conversation is saved before any summary, so /rewind can return to it.\nThe figure is an estimate from conversation size, corrected by the model service's own token counts when it sends them.\nUse /new for fresh context.", tui.status.context_label(), config.agent.compaction), vec![]));
                         continue;
                     }
                     "/approve" => {
@@ -1580,7 +1599,7 @@ async fn run_screen(
                                 Ok(loaded) => {
                                     config = loaded;
                                     tui.styles = crate::theme::styles_for_theme(&config.ui.theme);
-                                    if tui.status.model != config.provider.model { tui.status.context_window = None; }
+                                    if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
                                     tui.status.provider = config.provider.name.clone();
                                     tui.status.max_iterations = config.agent.max_iterations;
@@ -1604,7 +1623,7 @@ async fn run_screen(
                             changed.provider.model = argument.trim().into();
                             if changed.validate().is_ok() {
                                 config = changed;
-                                if tui.status.model != config.provider.model { tui.status.context_window = None; }
+                                if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
                                 tui.log.push(Message::System { text: format!("{} is used for this chat only. Use /models to choose and save a default.", config.provider.model), kind: SystemKind::Info });
                             } else { tui.log.push(Message::System { text: "That model setting is not valid. The previous model is unchanged.".into(), kind: SystemKind::Warning }); }
@@ -1748,7 +1767,10 @@ async fn run_screen(
                 let cancellation = cancel.subscribe();
                 let provider = config.build_provider();
                 let model = config.provider.model.clone();
-                let agent_config = AgentConfig { max_iterations: config.agent.max_iterations, temperature: Some(config.provider.temperature), max_tokens: Some(config.provider.max_tokens), project_instructions: config.agent.project_instructions, ..Default::default() };
+                let agent_config = AgentConfig { max_iterations: config.agent.max_iterations, temperature: Some(config.provider.temperature), max_tokens: Some(config.provider.max_tokens), project_instructions: config.agent.project_instructions,
+                    // This chat's /context setting first, then the size saved for this model.
+                    context_window: tui.status.context_window.or(config.provider.context_window()),
+                    compaction: config.agent.compaction.parse().unwrap_or_default(), ..Default::default() };
                 let policy = if plan { chimera_tools::ToolPolicy::read_only() } else { chimera_tools::ToolPolicy::supervised() };
                 let tools: Arc<dyn chimera_tools::ToolRouter> = match external.attached() {
                     Some(attached) if !plan => attached,

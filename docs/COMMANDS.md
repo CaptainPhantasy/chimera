@@ -62,9 +62,9 @@ Plain text sends a request in the selected mode. Text sent while a request is ru
 | `/load-older` | Load earlier saved messages of this conversation. |
 | `/latest` | Leave the earlier-output view and return to the live conversation. |
 | `/tools-view` | Pick any tool result on the current page to inspect. |
-| `/context` | Show the approximate context use of the next request. |
-| `/context N` | Tell CHIMERA your model's context limit in tokens. It is never guessed from a model name. |
-| `/context unknown` | Clear the saved limit for this chat. |
+| `/context` | Show the context limit in use, where it came from, and the approximate size of the next request. |
+| `/context N` | Set your model's context limit in tokens for this chat. Without it, CHIMERA uses the size saved for the model in settings, then what the model service reports. It is never guessed from a model name. |
+| `/context unknown` | Clear the limit you set for this chat. |
 | `/clear` | Clear the displayed messages; keep the saved conversation and its context. |
 
 ### Models and connections

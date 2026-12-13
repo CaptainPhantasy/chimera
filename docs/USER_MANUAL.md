@@ -88,11 +88,13 @@ This example is for a service on your own computer:
     "max_tokens": 8192,
     "request_timeout_secs": 120,
     "idle_timeout_secs": 30,
-    "max_response_bytes": 8388608
+    "max_response_bytes": 8388608,
+    "context_windows": { "YOUR_LOADED_MODEL": 32768 }
   },
   "agent": {
     "max_iterations": 40,
-    "project_instructions": true
+    "project_instructions": true,
+    "compaction": "auto"
   }
 }
 ```
@@ -110,8 +112,10 @@ Use the service's actual address and model name. CHIMERA adds `/chat/completions
 | `request_timeout_secs` | Total time allowed for one model request. |
 | `idle_timeout_secs` | Allowed wait between response pieces. |
 | `max_response_bytes` | Maximum response size CHIMERA accepts. |
+| `context_windows` | Optional. Context size in tokens for a model, by its exact name. Only needed when the model's service does not report one. See [Context limit and compaction](#context-limit-and-compaction). |
 | `agent.max_iterations` | Maximum model/tool steps for a request. |
 | `agent.project_instructions` | Send the project's `AGENTS.md` and `CHIMERA.md` with each request. On unless set to `false`. |
+| `agent.compaction` | How a long conversation is kept inside the model's limit: `auto`, `trim` or `off`. |
 
 Settings are JSON: use double quotes and no trailing commas. Unknown fields and invalid explicit settings produce errors rather than silently switching services.
 
@@ -132,6 +136,8 @@ CHIMERA reads its defaults, overlays the selected file, then overlays `CHIMERA_*
 | `CHIMERA_IDLE_TIMEOUT_SECS` | Response idle timeout. |
 | `CHIMERA_MAX_RESPONSE_BYTES` | Response size limit. |
 | `CHIMERA_MAX_ITERATIONS` | Work step limit. |
+| `CHIMERA_CONTEXT_WINDOW` | Context size in tokens for the model in use. |
+| `CHIMERA_COMPACTION` | `auto`, `trim` or `off`. |
 
 To choose a separate file for one launch:
 
@@ -190,9 +196,41 @@ Text you send while a request is running is queued and runs afterwards in the mo
 
 `/search TEXT` or Ctrl+F finds literal text in the current and archived screen output. `/load-older` loads earlier saved messages of the conversation, and `/latest` returns to the live view. `/tools-view` lets you pick any tool result on the page to inspect.
 
-### Context limit
+### Context limit and compaction
 
-A conversation can hold at most 4 MiB of saved text or 4,096 messages; a request that would pass that limit stops with an error, and nothing is summarized. `/context` shows an approximate size for the next request. `/context N` records your model's limit in tokens so the status bar can show headroom; CHIMERA does not guess the limit from a model name. The figure is an estimate from text size, not a tokenizer count. Use `/new` when a conversation is close to its limit.
+Every model can read only so much text at once: its context window. A long request used to stop with an error when the conversation got too big. Now CHIMERA keeps the conversation inside the limit itself and tells you each time it does.
+
+**Where the limit comes from.** It comes from the model you are using, in this order:
+
+1. What you set: `/context N` for this chat, or `provider.context_windows` in settings for a model by name, or `CHIMERA_CONTEXT_WINDOW` for the model in use.
+2. What the model's service reports. At the start of a request CHIMERA asks the service for its model list and uses the size given for your exact model. OpenRouter, Groq, Together, Mistral, vLLM, llama.cpp and LM Studio's own API report one. OpenAI's and Ollama's OpenAI-compatible lists do not.
+3. What the service says when it refuses. If a request is refused as too long, CHIMERA reads the limit from the refusal, compacts, and sends the request once more.
+4. If none of these gives a number, only CHIMERA's own storage limit applies: 4 MiB of conversation or 4,096 messages.
+
+CHIMERA never guesses a limit from a model's name. The size of the reply (`max_tokens`) and a small margin are kept free. Sizes are estimated from the length of the text and corrected by the service's own token counts when it sends them, so the figure in the status bar is an estimate.
+
+**What compaction does.** When the conversation is near the limit, CHIMERA works in two stages:
+
+1. **Shorten.** Old tool output, then old large tool inputs, are replaced by a one-line note saying how big they were. This needs no model and always gives the same result for the same conversation. The full text of every tool call and result stays in the session record.
+2. **Summarize.** If that is not enough, the oldest part of the conversation is replaced by a summary that the model writes in a separate request with no tools. Your most recent request in that part is kept word for word. Before the summary replaces anything, CHIMERA saves a restore point holding the full conversation; `/rewind` or `chimera rollback` returns to it.
+
+The newest messages are left alone unless they are over the limit by themselves. A single tool result that is too big for the context is shortened when it arrives, keeping its start and end; the session record keeps all of it.
+
+Each step appears in chat and in the ordinary terminal, for example `Context compacted: shortened 12 old tool results (310 KB to 96 KB).`, and is written to the session record as a `compaction` entry with the sizes before and after, the reason, the limit in use and, for a summary, the summary text and the restore point.
+
+**Settings.** `agent.compaction` (or `CHIMERA_COMPACTION`) chooses how far CHIMERA may go:
+
+| Value | Meaning |
+| --- | --- |
+| `auto` | Shorten, then summarize if needed. The default. |
+| `trim` | Shorten only. No model-written summary; the request stops if shortening is not enough. Choose this when every run must be repeatable from its record. |
+| `off` | Never change the conversation. A request stops with an error at the limit. |
+
+A summary is written by the model, so two runs can produce different summaries. That is why it is logged in full and why `trim` exists.
+
+**What can still stop a long request.** If the summary request fails, the request stops with that error and the conversation is unchanged. If the newest message alone is larger than the model's limit, the service will refuse it. A session's record is limited to 32 MiB; it holds every tool result once, so a session with a very large amount of tool output eventually reaches that limit and needs `/new`.
+
+`/context` shows the limit in use, where it came from, and the approximate size of the next request. `/context unknown` clears the size you set for this chat.
 
 ## Approvals and permissions
 

@@ -701,6 +701,7 @@ async fn show_run_event(event: RunEvent, format: OutputFormat, cancellation: Opt
                 else if kind == "tool_result" && value["ok"] == false { eprintln!("Tool failed: {}", value["output"]); }
                 else if kind == "instructions" { if let Some(line) = chimera_core::instructions::describe(&value) { eprintln!("{line}"); } }
                 else if kind == "policy" { eprintln!("{}", chimera_core::policy_file::describe_decision(&value)); }
+                else if kind == "compaction" { if let Some(line) = chimera_core::compaction::describe(&value) { eprintln!("\n{line}"); } }
             }
         },
         RunEvent::Approval { id, call, answer } => {
@@ -772,7 +773,8 @@ async fn run_objective_with_tools(objective: String, mode: ExecutionMode, format
     let tools:Arc<dyn ToolRouter>=external.as_ref().map(|p|p.clone() as Arc<dyn ToolRouter>).unwrap_or(tools);
     let config = AgentConfig { max_iterations: cfg.agent.max_iterations,
         temperature: Some(cfg.provider.temperature), max_tokens: Some(cfg.provider.max_tokens),
-        project_instructions: cfg.agent.project_instructions, ..Default::default() };
+        project_instructions: cfg.agent.project_instructions,
+        context_window: cfg.provider.context_window(), compaction: cfg.agent.compaction.parse()?, ..Default::default() };
     let mut session = SavedSession::create(workspace_root(), &objective).await?;
     output(format, json!({"event":"session","id":session.id,"model":cfg.provider.model,"provider":provider.name()}),
         format!("Session {} · {} · {}",session.id,provider.name(),cfg.provider.model))?;

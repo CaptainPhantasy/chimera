@@ -15,6 +15,7 @@ use chimera_llm::{
 };
 use chimera_tools::{ToolCall as RouterToolCall, ToolRouter};
 
+use crate::compaction::{self, CompactionMode};
 use crate::CreatureId;
 
 const MAX_CONVERSATION_BYTES: usize = 4 * 1024 * 1024;
@@ -64,6 +65,12 @@ pub struct AgentConfig {
     pub max_tokens: Option<u32>,
     /// Add the project's `AGENTS.md` and `CHIMERA.md` to the system prompt.
     pub project_instructions: bool,
+    /// The model's context window in tokens, when the user set one. Otherwise
+    /// the model service is asked, and failing that it is learned from the
+    /// service's own "too long" error.
+    pub context_window: Option<u64>,
+    /// How the harness keeps a long conversation within the limit.
+    pub compaction: CompactionMode,
 }
 
 impl Default for AgentConfig {
@@ -74,6 +81,8 @@ impl Default for AgentConfig {
             temperature: Some(0.0),
             max_tokens: Some(8192),
             project_instructions: true,
+            context_window: None,
+            compaction: CompactionMode::default(),
         }
     }
 }
@@ -247,6 +256,23 @@ where
     anyhow::ensure!(messages.len() <= 4096, "conversation exceeds the 4096-message limit");
     check_encoded_size(&messages, MAX_CONVERSATION_BYTES).map_err(|_| anyhow::anyhow!("conversation exceeds the 4 MiB limit"))?;
     stream_callback("messages".into(), serde_json::to_value(&messages)?);
+    // The limit comes from the model in use: the user's setting first, then
+    // what the model service reports. It is never guessed from a model name.
+    anyhow::ensure!(config.context_window != Some(0), "context_window must be positive when specified");
+    let mut limits = compaction::Limits {
+        mode: config.compaction, window_tokens: config.context_window,
+        window_source: if config.context_window.is_some() { "setting" } else { "unknown" },
+        max_reply_tokens: config.max_tokens, bytes_per_token: compaction::DEFAULT_BYTES_PER_TOKEN,
+        overhead_bytes: serde_json::to_vec(available_tools).map(|bytes| bytes.len()).unwrap_or(0), cap_bytes: None,
+    };
+    if limits.window_tokens.is_none() && limits.mode != CompactionMode::Off {
+        if let Some(reported) = provider.context_window(model).await {
+            limits.window_tokens = Some(reported);
+            limits.window_source = "service";
+        }
+    }
+    stream_callback("context".into(), limits.describe());
+    let mut overflow_retried = false;
     let mut steps = Vec::new();
     let mut total_prompt_tokens = 0u64;
     let mut total_completion_tokens = 0u64;
@@ -260,7 +286,14 @@ where
             error = Some(format!("iteration limit reached after {iteration} model requests"));
             break DoneReason::MaxIterations;
         }
-        // Bound history before cloning it into another request. Do not silently discard context.
+        // Keep the conversation inside the model's limit. Every step is reported;
+        // nothing is discarded silently.
+        if limits.mode != CompactionMode::Off && compaction::over(&messages, &limits.budget(), 0) {
+            if let Err(problem) = compact_now(provider, model, &mut messages, &limits, "the conversation was near the context limit", stream_callback).await {
+                error = Some(format!("{problem:#}; nothing was summarized"));
+                break DoneReason::Error;
+            }
+        }
         if messages.len() > 4096 || check_encoded_size(&messages, MAX_CONVERSATION_BYTES).is_err() {
             error = Some("conversation exceeds the 4096-message or 4 MiB limit; start a new session or shorten the retained history".into());
             break DoneReason::Error;
@@ -272,6 +305,8 @@ where
             tool_choice: None, temperature: config.temperature, max_tokens: config.max_tokens,
             top_p: None, stop: vec![], extra: Default::default(),
         };
+        let request_bytes = compaction::encoded_bytes(&req.messages).saturating_add(limits.overhead_bytes);
+        let mut round_prompt_tokens = None;
         debug!(iteration, model, "requesting completion");
         let mut content = String::new();
         let mut tool_calls = Vec::new();
@@ -316,6 +351,7 @@ where
                             stop_stream.notify_one();
                         }
                         round_usage_available = true;
+                        round_prompt_tokens = Some(usage.prompt_tokens);
                         match (total_prompt_tokens.checked_add(usage.prompt_tokens), total_completion_tokens.checked_add(usage.completion_tokens)) {
                             (Some(prompt), Some(completion)) => { total_prompt_tokens = prompt; total_completion_tokens = completion; }
                             _ => { stream_error = Some("provider token counts overflowed".into()); round_usage_available = false; }
@@ -347,6 +383,34 @@ where
                 stream_error = Some(problem.to_string());
             }
         }
+        if stream_error.is_none() {
+            overflow_retried = false;
+            // Learn this model's real bytes-per-token from what the service counted.
+            if let Some(measured) = round_prompt_tokens.and_then(|tokens| compaction::measured_bytes_per_token(request_bytes, tokens)) {
+                limits.bytes_per_token = measured;
+            }
+        }
+        // The service refused the request as too long: learn its limit, compact, and ask once more.
+        if let (Some(problem), true, false) = (&stream_error, response.content.is_none() && limits.mode != CompactionMode::Off, overflow_retried) {
+            if let Some(stated) = compaction::context_overflow(problem) {
+                overflow_retried = true;
+                if let Some(tokens) = stated.filter(|tokens| limits.window_tokens.is_none_or(|known| *tokens < known) && limits.window_source != "setting") {
+                    limits.window_tokens = Some(tokens);
+                    limits.window_source = "error";
+                }
+                // Whatever the estimate said, this many bytes did not fit.
+                limits.cap_bytes = Some(request_bytes.saturating_sub(limits.overhead_bytes) / 10 * 7);
+                stream_callback("context".into(), limits.describe());
+                match compact_now(provider, model, &mut messages, &limits, "the model service refused the request as too long", stream_callback).await {
+                    Ok(true) => continue 'run,
+                    Ok(false) => {}
+                    Err(failed) => {
+                        error = Some(format!("{problem}; {failed:#}"));
+                        break DoneReason::Error;
+                    }
+                }
+            }
+        }
         if let Some(problem) = stream_error {
             // Preserve text already displayed, but never run partial or invalid tool calls.
             if let Some(text) = response.content {
@@ -360,7 +424,12 @@ where
         }
         let recorded: Vec<RecordedToolCall> = response.tool_calls.iter().map(RecordedToolCall::from_llm).collect();
         steps.push(AgentStep::Model { content: response.content.clone(), tool_calls: recorded.clone(), finish_reason: response.finish_reason.clone() });
-        if !append_bounded_message(&mut messages, Message::assistant_with_tools(response.content.clone(), response.tool_calls.clone())) {
+        let reply = Message::assistant_with_tools(response.content.clone(), response.tool_calls.clone());
+        let mut appended = append_bounded_message(&mut messages, reply.clone());
+        if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "the model's reply did not fit", stream_callback).await, Ok(true)) {
+            appended = append_bounded_message(&mut messages, reply);
+        }
+        if !appended {
             error = Some("model response exceeds the remaining 4096-message or 4 MiB conversation limit; response remains in the run steps and no tool from it was executed".into());
             break DoneReason::Error;
         }
@@ -389,7 +458,19 @@ where
             if check_encoded_size(&result.output, MAX_TOOL_RESULT_BYTES).is_err() {
                 result = chimera_tools::ToolResult { ok:false, output:serde_json::json!({"error":"tool output exceeds the 1 MiB result limit; its action may have occurred; inspect saved state before any retry"}), evidence:vec![] };
             }
-            if !append_bounded_message(&mut messages, Message::tool_result(&call.id, serde_json::to_string(&result.output)?)) {
+            let mut text = serde_json::to_string(&result.output)?;
+            // One result may take at most two fifths of the context; the run record keeps all of it.
+            if limits.mode != CompactionMode::Off {
+                if let Some(shorter) = compaction::shorten_result(&text, limits.budget().limit_bytes / 5 * 2) {
+                    stream_callback("compaction".into(), serde_json::to_value(compaction::shortened_report(text.len(), shorter.len(), &limits))?);
+                    text = shorter;
+                }
+            }
+            let mut appended = append_bounded_message(&mut messages, Message::tool_result(&call.id, &text));
+            if !appended && matches!(compact_now(provider, model, &mut messages, &limits, "a tool result did not fit", stream_callback).await, Ok(true)) {
+                appended = append_bounded_message(&mut messages, Message::tool_result(&call.id, &text));
+            }
+            if !appended {
                 result = chimera_tools::ToolResult { ok:false, output:serde_json::json!({"error":"tool result exceeds the remaining conversation limit; its action may have occurred; inspect current state before any retry"}), evidence:vec![] };
                 append_bounded_message(&mut messages, Message::tool_result(&call.id, serde_json::to_string(&result.output)?));
             }
@@ -409,6 +490,31 @@ where
     if let Some(problem) = &error { stream_callback("error".into(), serde_json::Value::String(problem.clone())); }
     Ok(AgentRunResult { final_answer, steps, done_reason, iterations: iteration,
         total_prompt_tokens, total_completion_tokens, usage_available: usage_available && iteration > 0, messages, error })
+}
+
+/// Compact the conversation and report each step. The reports go out before
+/// the new conversation does, so the caller can still save the old one when a
+/// step calls for it. Returns whether anything changed.
+async fn compact_now<F>(
+    provider: &dyn LlmProvider, model: &str, messages: &mut Vec<Message>,
+    limits: &compaction::Limits, reason: &str, stream_callback: &mut F,
+) -> anyhow::Result<bool>
+where
+    F: FnMut(String, serde_json::Value) + Send,
+{
+    let (reports, failed) = compaction::make_room(provider, model, messages, limits, reason).await;
+    // Steps taken before a failure changed the conversation, so they are reported too.
+    for report in &reports {
+        info!(stage = %report.stage, before = report.before_bytes, after = report.after_bytes, "context compacted");
+        stream_callback("compaction".into(), serde_json::to_value(report)?);
+    }
+    if !reports.is_empty() {
+        stream_callback("messages".into(), serde_json::to_value(&*messages)?);
+    }
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(!reports.is_empty()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -952,4 +1058,160 @@ mod tests {
         assert_eq!(*tools.0.lock().await,1);assert!(serde_json::to_vec(&result.messages).unwrap().len()<=MAX_CONVERSATION_BYTES);
     }
 
+    /// Asks for one tool per request until `rounds` are done, then answers.
+    /// Records every request, refuses any that is over `refuse_over` bytes the
+    /// way a model service does, and writes summaries when asked for one.
+    struct LongWork {
+        rounds: usize,
+        refuse_over: Option<usize>,
+        window: Option<u64>,
+        fail_summary: bool,
+        requests: std::sync::Mutex<Vec<(usize, bool)>>,
+        summaries: std::sync::atomic::AtomicUsize,
+    }
+    impl LongWork {
+        fn new(rounds: usize) -> Self { Self { rounds, refuse_over: None, window: None, fail_summary: false, requests: Default::default(), summaries: Default::default() } }
+    }
+    #[async_trait]
+    impl LlmProvider for LongWork {
+        fn name(&self) -> &str { "long-work" }
+        async fn context_window(&self, _: &str) -> Option<u64> { self.window }
+        async fn complete(&self, request: &CompletionRequest) -> Result<CompletionResponse, LlmError> {
+            let bytes = serde_json::to_vec(&request.messages).unwrap().len();
+            if request.tools.is_empty() && request.messages[0].content.as_deref().is_some_and(|text| text.starts_with("You are writing a handover note")) {
+                self.summaries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_summary { return Err(LlmError::Provider { status: 503, body: "busy".into() }); }
+                return Ok(CompletionResponse { content: Some("Goal: finish the long job. Steps so far succeeded.".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });
+            }
+            let refused = self.refuse_over.is_some_and(|limit| bytes > limit);
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((bytes, refused));
+            if refused {
+                return Err(LlmError::Provider { status: 400, body: r#"{"error":{"message":"This model's maximum context length is 16000 tokens. However, your messages resulted in 40000 tokens.","code":"context_length_exceeded"}}"#.into() });
+            }
+            let accepted = requests.iter().filter(|(_, refused)| !refused).count();
+            if accepted > self.rounds {
+                return Ok(CompletionResponse { content: Some("all done".into()), tool_calls: vec![], finish_reason: Some("stop".into()), usage: None });
+            }
+            Ok(CompletionResponse { content: None, finish_reason: Some("tool_calls".into()), usage: None,
+                tool_calls: vec![ToolCall { id: format!("call-{accepted}"), kind: "function".into(), function: chimera_llm::FunctionCall { name: "read_file".into(), arguments: r#"{"path":"big.txt"}"#.into() } }] })
+        }
+    }
+    struct BigOutput(usize);
+    #[async_trait]
+    impl ToolRouter for BigOutput {
+        async fn call(&self, _: RouterToolCall) -> anyhow::Result<ToolResult> { Ok(ToolResult { ok: true, output: serde_json::json!({"content": "x".repeat(self.0)}), evidence: vec![] }) }
+        async fn list(&self) -> anyhow::Result<Vec<ToolDescriptor>> { Ok(vec![]) }
+        async fn healthcheck(&self, _: &str) -> anyhow::Result<bool> { Ok(true) }
+    }
+    async fn long_run(provider: &LongWork, output: usize, config: AgentConfig) -> (AgentRunResult, Vec<(String, serde_json::Value)>) {
+        let mut seen = Vec::new();
+        let result = run_agent_loop(provider, &BigOutput(output), "m", "do the long job", Uuid::new_v4(), &config, &[], &mut |kind, value| {
+            if matches!(kind.as_str(), "compaction" | "context" | "messages") { seen.push((kind, value)); }
+        }).await.unwrap();
+        (result, seen)
+    }
+    fn count(seen: &[(String, serde_json::Value)], stage: &str) -> usize {
+        seen.iter().filter(|(kind, value)| kind == "compaction" && value["stage"] == stage).count()
+    }
+
+    #[tokio::test]
+    async fn a_long_request_is_compacted_to_the_model_window_and_finishes() {
+        // 10,000 tokens: about 28 KB for the conversation. Sixty 4 KB results would need 250 KB.
+        let config = AgentConfig { max_iterations: 100, max_tokens: Some(2_000), context_window: Some(10_000), ..Default::default() };
+        let limit = compaction::budget(Some(10_000), Some(2_000), 4.0).limit_bytes;
+        let provider = LongWork::new(60);
+        let (result, seen) = long_run(&provider, 4_000, config.clone()).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer), "{:?}", result.error);
+        assert_eq!(result.final_answer.as_deref(), Some("all done"));
+        assert_eq!(provider.requests.lock().unwrap().len(), 61);
+        // No request ever went out over the limit, and every tool still ran once.
+        assert!(provider.requests.lock().unwrap().iter().all(|(bytes, _)| *bytes <= limit), "limit {limit}");
+        assert_eq!(result.steps.iter().filter(|step| matches!(step, AgentStep::Tool { ok: true, .. })).count(), 60);
+        assert!(count(&seen, "trim") > 0);
+        assert_eq!(seen[1].1["window_tokens"], 10_000);
+        assert_eq!(seen[1].1["source"], "setting");
+        // Each report is announced before the conversation it produced.
+        let first = seen.iter().position(|(kind, _)| kind == "compaction").unwrap();
+        assert_eq!(seen[first + 1].0, "messages");
+        assert!(seen[first].1["after_bytes"].as_u64() < seen[first].1["before_bytes"].as_u64());
+        // The request and the system prompt are never touched.
+        assert_eq!(result.messages[0].content.as_deref(), Some(config.system_prompt.as_str()));
+        assert!(result.messages.iter().any(|message| message.role == chimera_llm::Role::User && message.content.as_deref().is_some_and(|text| text.ends_with("do the long job"))));
+
+        // With compaction off, the same work stops the old way instead of sending oversized requests forever.
+        let off = AgentConfig { compaction: CompactionMode::Off, ..config.clone() };
+        let (result, seen) = long_run(&LongWork { refuse_over: Some(limit), ..LongWork::new(60) }, 4_000, off).await;
+        assert!(matches!(result.done_reason, DoneReason::Error));
+        assert!(result.error.unwrap().contains("context_length_exceeded"));
+        assert_eq!(count(&seen, "trim") + count(&seen, "summary"), 0);
+    }
+
+    #[tokio::test]
+    async fn many_small_steps_are_summarized_and_trim_only_mode_never_asks_the_model() {
+        // Results too small to trim, so only a summary can make room.
+        let config = AgentConfig { max_iterations: 400, max_tokens: Some(2_000), context_window: Some(10_000), ..Default::default() };
+        let provider = LongWork::new(300);
+        let (result, seen) = long_run(&provider, 200, config.clone()).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer), "{:?}", result.error);
+        assert!(count(&seen, "summary") >= 1);
+        assert_eq!(provider.summaries.load(std::sync::atomic::Ordering::SeqCst), count(&seen, "summary"));
+        assert!(result.messages[1].content.as_deref().unwrap().contains("Goal: finish the long job."));
+        assert!(result.messages.len() < 300);
+
+        let provider = LongWork::new(300);
+        let (_, seen) = long_run(&provider, 200, AgentConfig { compaction: CompactionMode::Trim, ..config }).await;
+        assert_eq!(provider.summaries.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(count(&seen, "summary"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_stops_the_request_with_the_reason_and_keeps_the_conversation() {
+        let config = AgentConfig { max_iterations: 400, max_tokens: Some(2_000), context_window: Some(10_000), ..Default::default() };
+        let provider = LongWork { fail_summary: true, ..LongWork::new(300) };
+        let (result, seen) = long_run(&provider, 200, config).await;
+        assert!(matches!(result.done_reason, DoneReason::Error));
+        let error = result.error.unwrap();
+        assert!(error.contains("could not summarize the earlier conversation") && error.contains("nothing was summarized"), "{error}");
+        assert_eq!(provider.summaries.load(std::sync::atomic::Ordering::SeqCst), 1, "one attempt, no retry loop");
+        assert_eq!(count(&seen, "summary"), 0);
+        // Every message is still there for the next request or a retry.
+        assert!(result.messages.iter().any(|message| message.content.as_deref() == Some("do the long job")));
+        assert!(result.messages.len() > 100);
+    }
+
+    #[tokio::test]
+    async fn the_window_comes_from_the_service_or_is_learned_from_its_refusal() {
+        // Reported by the service: used without any setting.
+        let provider = LongWork { window: Some(10_000), ..LongWork::new(40) };
+        let (result, seen) = long_run(&provider, 4_000, AgentConfig { max_iterations: 100, max_tokens: Some(2_000), ..Default::default() }).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer));
+        assert_eq!(seen[1].1["source"], "service");
+        assert!(count(&seen, "trim") > 0);
+
+        // Unknown: the service refuses one request, CHIMERA learns the limit, compacts, and carries on.
+        let provider = LongWork { refuse_over: Some(60_000), ..LongWork::new(40) };
+        let (result, seen) = long_run(&provider, 4_000, AgentConfig { max_iterations: 100, max_tokens: Some(2_000), ..Default::default() }).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer), "{:?}", result.error);
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.iter().filter(|(_, refused)| *refused).count(), 1, "one refusal is enough to learn the limit");
+        assert_eq!(requests.iter().filter(|(_, refused)| !refused).count(), 41);
+        assert_eq!(seen[1].1["source"], "unknown");
+        let learned = seen.iter().filter(|(kind, _)| kind == "context").nth(1).unwrap();
+        assert_eq!(learned.1["source"], "error");
+        assert_eq!(learned.1["window_tokens"], 16_000);
+        assert!(seen.iter().any(|(kind, value)| kind == "compaction" && value["reason"] == "the model service refused the request as too long"));
+    }
+
+    #[tokio::test]
+    async fn one_huge_tool_result_is_shortened_instead_of_ending_the_request() {
+        let provider = LongWork::new(1);
+        let (result, seen) = long_run(&provider, 500_000, AgentConfig { max_tokens: Some(2_000), context_window: Some(10_000), ..Default::default() }).await;
+        assert!(matches!(result.done_reason, DoneReason::FinalAnswer), "{:?}", result.error);
+        assert_eq!(count(&seen, "result"), 1);
+        let kept = result.messages.iter().find(|message| message.role == chimera_llm::Role::Tool).unwrap().content.clone().unwrap();
+        assert!(kept.len() < 13_000 && kept.contains("CHIMERA shortened this tool result"));
+        // The run's own record still has all of it.
+        assert!(result.steps.iter().any(|step| matches!(step, AgentStep::Tool { output, .. } if output["content"].as_str().unwrap().len() == 500_000)));
+    }
 }

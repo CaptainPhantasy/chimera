@@ -53,7 +53,10 @@ const CONTROLS: &[(&str, &str)] = &[
         "/load-older /latest",
         "older transcript pages or live output",
     ),
-    ("/context N", "set known model capacity for this chat"),
+    (
+        "/context N",
+        "show the context limit in use, or set it for this chat",
+    ),
     ("/queue", "inspect, edit or resume queued follow-ups"),
     (
         "Ctrl+A/E/K/U/W",

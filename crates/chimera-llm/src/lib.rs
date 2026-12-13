@@ -277,6 +277,27 @@ pub trait LlmProvider: Send + Sync {
         Ok(())
     }
 
+    /// The context window, in tokens, that the service itself reports for
+    /// `model`. `None` when the service does not say; never a guess from a name.
+    async fn context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+}
+
+/// Read one model's context window from the body of a `GET /models` reply.
+/// Services use different field names; only a number the service gave for
+/// this exact model is used.
+pub fn context_window_from_models(body: &serde_json::Value, model: &str) -> Option<u64> {
+    let entries = body.get("data").or_else(|| body.get("models")).and_then(|list| list.as_array())?;
+    let entry = entries.iter().find(|entry| {
+        ["id", "name", "model"].iter().any(|key| entry.get(key).and_then(|value| value.as_str()) == Some(model))
+    })?;
+    let number = |value: &serde_json::Value| value.as_u64().filter(|tokens| (1_000..=100_000_000).contains(tokens));
+    ["loaded_context_length", "context_length", "context_window", "max_context_length", "max_model_len", "max_input_tokens", "inputTokenLimit"]
+        .iter()
+        .find_map(|key| entry.get(key).and_then(number))
+        .or_else(|| entry.get("top_provider").and_then(|top| top.get("context_length")).and_then(number))
+        .or_else(|| entry.get("meta").and_then(|meta| meta.get("n_ctx_train")).and_then(number))
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +345,8 @@ pub struct OpenAiCompatibleProvider {
     api_key: String,
     client: reqwest::Client,
     limits: RequestLimits,
+    /// What the service reported per model, asked once per provider.
+    reported_windows: std::sync::Mutex<std::collections::HashMap<String, Option<u64>>>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -334,6 +357,7 @@ impl OpenAiCompatibleProvider {
             api_key: api_key.into(),
             client: reqwest::Client::new(),
             limits: RequestLimits::default(),
+            reported_windows: Default::default(),
         }
     }
 
@@ -447,6 +471,30 @@ impl LlmProvider for OpenAiCompatibleProvider {
             parser.finish(on_delta)
         }).await.map_err(|_| LlmError::Timeout("completing the request"))?
             .map_err(|error| self.redact_error(error))
+    }
+
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        if let Some(known) = self.reported_windows.lock().unwrap().get(model) {
+            return *known;
+        }
+        base_url_is_local(&self.base_url).ok()?;
+        // A short, bounded question. Any failure means "the service did not say".
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut request = self.client.get(format!("{}/models", self.base_url));
+            if !self.api_key.is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
+            let response = request.send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let bytes = self.body_bytes(response).await.ok()?;
+            context_window_from_models(&serde_json::from_slice(&bytes).ok()?, model)
+        }).await;
+        // A timeout is not remembered, so a slow start does not hide the answer for good.
+        let reported = asked.ok()?;
+        self.reported_windows.lock().unwrap().insert(model.to_string(), reported);
+        reported
     }
 }
 
@@ -948,4 +996,37 @@ mod tests {
         assert!(usage.is_none());
     }
 
+    #[test]
+    fn the_context_window_is_read_only_from_what_the_service_reports_for_that_model() {
+        let window = |body: serde_json::Value, model: &str| context_window_from_models(&body, model);
+        // The shapes services use for the same fact.
+        assert_eq!(window(serde_json::json!({"data":[{"id":"a/b","context_length":200000}]}), "a/b"), Some(200_000));
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","context_window":131072}]}), "m"), Some(131_072));
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","max_model_len":32768}]}), "m"), Some(32_768));
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","max_context_length":32000}]}), "m"), Some(32_000));
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","meta":{"n_ctx_train":8192}}]}), "m"), Some(8_192));
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","top_provider":{"context_length":64000}}]}), "m"), Some(64_000));
+        // What is loaded now wins over what the model could support.
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","max_context_length":131072,"loaded_context_length":4096}]}), "m"), Some(4_096));
+        // No number, another model, or a nonsense value: unknown, never a guess.
+        assert_eq!(window(serde_json::json!({"data":[{"id":"gpt-4o-mini","object":"model"}]}), "gpt-4o-mini"), None);
+        assert_eq!(window(serde_json::json!({"data":[{"id":"other","context_length":200000}]}), "m"), None);
+        assert_eq!(window(serde_json::json!({"data":[{"id":"m","context_length":12}]}), "m"), None);
+        assert_eq!(window(serde_json::json!({"error":"no"}), "m"), None);
+    }
+
+    #[tokio::test]
+    async fn the_provider_asks_the_service_once_and_treats_failure_as_unknown() {
+        let body = br#"{"object":"list","data":[{"id":"local-model","context_length":16384}]}"#.to_vec();
+        let (url, server) = fixed_http_server("200 OK", body).await;
+        let provider = OpenAiCompatibleProvider::new("fixture", url, "");
+        assert_eq!(provider.context_window("local-model").await, Some(16_384));
+        server.await.unwrap();
+        // The server is gone; the remembered answer is used without another request.
+        assert_eq!(provider.context_window("local-model").await, Some(16_384));
+        let (url, server) = fixed_http_server("404 Not Found", b"{}".to_vec()).await;
+        let provider = OpenAiCompatibleProvider::new("fixture", url, "");
+        assert_eq!(provider.context_window("local-model").await, None);
+        server.await.unwrap();
+    }
 }

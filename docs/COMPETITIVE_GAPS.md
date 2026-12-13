@@ -45,7 +45,7 @@ New since October and not on the original list: `/diff`, `/search`, `/queue`, `/
 
 | # | Gap | Class | Priority | Status at `7190d99` |
 |---|---|---|---|---|
-| 1 | Context compaction | Feature (caution) | P1 | Open |
+| 1 | Context compaction | Feature (caution) | P1 | Done |
 | 2 | Project instruction files (`AGENTS.md`) | Determinism | P0 | Done |
 | 3 | Native providers and account sign-in | Feature | P2 | Partly done |
 | 4 | Persistent model selection | Determinism | P1 | Done |
@@ -77,7 +77,8 @@ P0 makes CHIMERA usable day to day and establishes its distinctive position. P1 
 ## Part 1 — The 20 competitor gaps
 
 ### 1. Context compaction
-- **CHIMERA:** Work stops when the conversation reaches 4 MiB or 4,096 messages. Nothing is summarized (`crates/chimera-core/src/agent.rs:20`, `:261`).
+- **Update, 13 December 2026:** done. Near the model's limit the harness shortens old tool output, then summarizes the oldest messages if needed (`crates/chimera-core/src/compaction.rs`). Each step is logged with sizes and reason; shortened output stays in the session record and a restore point is saved before a summary. The limit comes from the model in use: a setting, the service's model list, or its refusal. `agent.compaction` is `auto`, `trim` or `off`. There is no manual `/compact` command.
+- **CHIMERA (before):** Work stopped when the conversation reached 4 MiB or 4,096 messages. Nothing was summarized.
 - **Competitors:** Claude Code has `/compact [focus]` and compacts automatically near the limit. Codex CLI has `/compact`. OpenCode compacts automatically.
 - **Needed:** Compaction the harness controls. Record exactly what was summarized, keep the original turns on disk, and allow a policy to turn it off. A model-written summary varies between runs, so it must be logged.
 

@@ -45,7 +45,11 @@ pub struct StatusInfo {
     pub branch: String,
     pub queued: usize,
     pub context_tokens: u64,
+    /// Set for this chat with `/context N`.
     pub context_window: Option<u64>,
+    /// The limit the last request used when none was set here: reported by
+    /// the model service, saved in settings, or learned from a refusal.
+    pub detected_window: Option<u64>,
 }
 
 /// Spinner glyphs cycled by the running status label.
@@ -63,7 +67,7 @@ fn elapsed_str(elapsed: std::time::Duration) -> String {
 
 impl StatusInfo {
     pub fn context_label(&self) -> String {
-        match self.context_window {
+        match self.context_window.or(self.detected_window) {
             Some(limit) => format!("ctx ~{}/{}", self.context_tokens, limit),
             None => format!("ctx ~{}/?", self.context_tokens),
         }

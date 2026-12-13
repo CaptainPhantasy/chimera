@@ -1407,6 +1407,15 @@ mod tests {
         ) -> std::result::Result<CompletionResponse, LlmError> {
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
+            // Hold the first request until a second one is in flight, so the
+            // test proves real overlap without depending on how fast the
+            // machine starts the next specialist. A serial runner would time
+            // out here and leave the peak at one.
+            let waited = tokio::time::Instant::now();
+            while self.peak.load(Ordering::SeqCst) < 2 && waited.elapsed() < Duration::from_secs(20) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // Stay in flight briefly so a third concurrent request would be seen.
             tokio::time::sleep(Duration::from_millis(40)).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
             Ok(CompletionResponse {

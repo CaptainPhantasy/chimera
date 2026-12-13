@@ -15,7 +15,7 @@ jobs:
   macos-developer-workspace:
     name: macOS build and direct UX acceptance
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_JOBS: 2
@@ -55,3 +55,39 @@ jobs:
       # Only the ten named PR-review scenarios; do not match unrelated preview tests.
       - name: Verify the ten reviewed workspace safety scenarios directly
         run: cargo test --locked -p chimera-tui --lib reviewfix_ -- --test-threads=1
+
+      # The named cases above are the reviewed acceptance evidence. This step
+      # is the whole suite, as .proofline.json requires, so a green run means
+      # every test passed and not only the selected ones.
+      - name: Run every workspace test
+        run: cargo test --workspace --locked
+
+  linux-build-and-tests:
+    name: Linux build, static checks and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - name: Check out the exact revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust build and static-check components
+        run: |
+          # Same pinned compiler as the macOS job.
+          rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.98.0
+
+      - name: Build the application
+        run: cargo build --locked -p chimera-cli
+
+      - name: Reject compiler and static-analysis warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tests that run a real shell command need the operating-system sandbox,
+      # which is macOS-only today; they report as ignored here, not passed.
+      - name: Run every workspace test
+        run: cargo test --workspace --locked

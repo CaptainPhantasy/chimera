@@ -909,11 +909,9 @@ mod default_router_tests {
     use std::path::Path;
 
     fn unique_dir() -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("chimera-tools-test-{nanos}"));
+        // A clock reading is not unique: tests run in parallel and some
+        // systems only tick every microsecond, so two tests shared a folder.
+        let dir = std::env::temp_dir().join(format!("chimera-tools-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -996,6 +994,13 @@ mod default_router_tests {
     }
 
     #[test]
+    // Runs a real command, which needs the operating-system sandbox. Only
+    // macOS has one today; the Linux sandbox is item 9 in
+    // docs/COMPETITIVE_GAPS.md. Widen this when that lands.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "needs the OS sandbox, which is macOS-only until the Linux sandbox lands"
+    )]
     fn bash_runs_command() {
         let dir = unique_dir();
         let router = router_for(&dir);

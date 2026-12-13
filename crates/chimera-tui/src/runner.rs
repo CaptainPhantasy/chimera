@@ -1888,12 +1888,15 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_e_opens_the_editor_without_touching_the_draft() {
+    fn ctrl_g_opens_the_editor_without_touching_the_draft() {
         let mut tui = Tui::new(String::new(), "test".into(), "test".into());
         for c in "long draft 世界".chars() {
             tui.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
+        // Ctrl+E is the familiar end-of-line shortcut and must not open the editor.
         tui.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert!(tui.rx.try_recv().is_err());
+        tui.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
         assert!(matches!(
             tui.rx.try_recv().unwrap(),
             TuiEvent::Submit(text) if text == "/editor"
@@ -1929,7 +1932,9 @@ mod tests {
 
         tui.input.buffer.clear();
         tui.input.cursor = 0;
-        for c in "/se".chars() {
+        // "/set" matches one command, so the result cannot drift when more
+        // commands that share a shorter prefix are added.
+        for c in "/set".chars() {
             tui.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         tui.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));

@@ -68,9 +68,6 @@ The first tagged build. It targets macOS and is built from source with Rust 1.98
 
 - CI builds the app and runs strict Clippy and every workspace test on macOS and Linux.
 - Pushing a version tag builds, tests and packages the program, then publishes a GitHub release with an Apple silicon archive, its installer and SHA-256 checksums. The archive is not signed or notarized.
-### Quality
-
-- CI builds the app and runs strict Clippy and every workspace test on macOS and Linux.
 
 ### Known limits
 

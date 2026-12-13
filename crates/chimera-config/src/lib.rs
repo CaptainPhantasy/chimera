@@ -529,12 +529,9 @@ mod tests {
     }
 
     fn uuid_for_test() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!("{nanos}")
+        // A clock reading is not unique: tests run in parallel and some
+        // systems only tick every microsecond, so two tests shared a folder.
+        uuid::Uuid::new_v4().to_string()
     }
 
     #[test]

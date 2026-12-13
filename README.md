@@ -52,7 +52,7 @@ Planning can read the project. File changes and shell commands need approval for
 
 ![CHIMERA keyboard and chat command help](docs/images/chimera-help.png)
 
-*Help inside the running app. F1 opens it; Escape closes it.*
+*Help inside the running app. F1 opens it; Escape closes it. Captured from an earlier 0.1.0 build; the current help lists more commands.*
 
 ## More tools in the garage
 

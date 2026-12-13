@@ -23,43 +23,106 @@ For CHIMERA 0.1.0. Run terminal commands from your project folder. `chimera` mea
 
 ## Inside chat
 
-Type these in CHIMERA, not at your shell prompt.
+Type these in CHIMERA, not at your shell prompt. Type `/` to see suggestions; Tab completes the highlighted one. Commands that open a panel refuse to open while a request is running, so finish or `/cancel` it first.
+
+### Sending work
+
+| Command | What it does |
+| --- | --- |
+| `/run` | Select RUN mode. It stays selected for follow-ups; changes still need approval. |
+| `/run TEXT` | Select RUN mode and send `TEXT` as a request. |
+| `/plan` | Select PLAN mode: read and advise only. It stays selected for follow-ups. |
+| `/plan TEXT` | Select PLAN mode and send `TEXT` as a read-only request. |
+| `/queue` | Show requests queued behind the running one. Enter moves one back to the input for editing. |
+| `/queue resume` | Continue queued requests after a cancel paused them. |
+| `/cancel` | Stop the current request and stay in chat. Queued requests are paused, not discarded. |
+| `/editor` | Write the draft in your editor. The saved text returns to the input; nothing is sent until you press Enter. |
+
+Plain text sends a request in the selected mode. Text sent while a request is running is queued. A saved read-only policy, or a launch with `--profile read-only`, still applies to `/run`.
+
+### Reviewing and approving
+
+| Command | What it does |
+| --- | --- |
+| `/approve` | Reopen the review panel for the waiting action. The panel shows the exact change; refusing is selected by default. |
+| `/deny` | Reject the waiting action. |
+| `/diff` | Review staged, unstaged and untracked project changes. Read-only; protected files are left out. |
+| `/permissions` | See and change autonomy, project read-only, disabled tools and pending approvals in one place. Allowing more asks you to confirm. |
+| `/rewind` | List the automatic snapshots of files edited by earlier turns, preview a restore, and restore after you confirm. |
+
+### Conversations and history
+
+| Command | What it does |
+| --- | --- |
+| `/new` | Start a fresh conversation with fresh context. The current one stays saved. |
+| `/sessions` | Browse this project's saved conversations, newest activity first. Enter resumes one; Delete archives it after you confirm. Archived conversations can be restored from the same list. |
+| `/search TEXT` | Find literal text in the current and archived screen output. Without `TEXT`, a search form opens. |
+| `/load-older` | Load earlier saved messages of this conversation. |
+| `/latest` | Leave the earlier-output view and return to the live conversation. |
+| `/tools-view` | Pick any tool result on the current page to inspect. |
+| `/context` | Show the approximate context use of the next request. |
+| `/context N` | Tell CHIMERA your model's context limit in tokens. It is never guessed from a model name. |
+| `/context unknown` | Clear the saved limit for this chat. |
+| `/clear` | Clear the displayed messages; keep the saved conversation and its context. |
+
+### Models and connections
+
+| Command | What it does |
+| --- | --- |
+| `/connect` or `/setup` | Choose a provider, enter a masked key, check its connection, and save a model. |
+| `/models` | List a service's available models and save your choice as the default. |
+| `/model` | Show the selected model. |
+| `/model NAME` | Change the model for this open chat only; it is not saved. |
+| `/reload` | Reload saved settings when no request is running. |
+| `/tools` | List built-in tool descriptions. |
+| `/mcp` | Show, add, check and attach external tool servers for this chat. Each tool call still needs its own approval. |
+
+### Project memory, procedures and background work
+
+| Command | What it does |
+| --- | --- |
+| `/memory` | Browse, search, edit and archive the saved project facts the agent reads. |
+| `/remember` or `/remember TEXT` | Save a project fact after you review and confirm it. |
+| `/skills` | List saved procedures, or capture this conversation as a new one. |
+| `/skills NAME` | Run a saved procedure as a normal request with the usual approvals. |
+| `/jobs` | List, create, pause, resume and stop scheduled background work. Jobs run only while the background service is up. |
+
+### Screen and exit
 
 | Command | What it does |
 | --- | --- |
 | `/help` or `/?` | Open help. |
-| `/connect` or `/setup` | Choose a provider, enter a masked key, check its connection, and save a model. |
-| `/reload` | Reload saved settings when no request is running. |
-| `/model` | Show the selected model. |
-| `/models` | List a service's available models and save your choice as the default. |
-| `/model NAME` | Change the model for this open chat; does not save it to the settings file. |
-| `/tools` | List built-in tool descriptions. |
-| `/sessions` | List this project's saved session identifiers. |
-| `/plan TEXT` | Send a request in read-only mode. |
-| `/run TEXT` | Send a normal request, subject to saved permissions. |
-| `/approve` or `/deny` | Decide the currently displayed action once. |
-| `/cancel` | Stop the current request and stay in chat. |
-| `/clear` | Clear displayed messages; keep saved conversation context. |
-| `/theme` | Switch between light and dark. |
+| `/theme` | Switch between light and dark. The choice is remembered. |
 | `/quit` or `/exit` | Stop work and leave the screen. |
 
-Plain text sends a normal request. A saved read-only policy still applies to `/run`.
+### Keys
 
 | Key | Action |
 | --- | --- |
-| Enter | Send input. |
+| Enter | Send input, or complete the highlighted command suggestion. |
 | Shift+Enter or Alt+Enter | Add a new line, if your terminal sends that key combination. |
-| Up / Down | Browse earlier input; scroll when help is open. |
+| Tab | Complete a command suggestion; otherwise expand or fold the latest tool result. |
+| Shift+Tab | Fold every tool result. |
+| Up / Down | Move through command suggestions, or browse earlier input. Input history survives restarts. |
 | Left / Right / Home / End | Move the input cursor. |
 | Alt+Left / Alt+Right | Move by word. |
+| Ctrl+A / Ctrl+E | Jump to the start / end of the line. |
+| Ctrl+K / Ctrl+U | Delete to the end / start of the line. |
+| Ctrl+W | Delete the word to the left. |
 | PageUp / PageDown | Scroll the conversation. |
-| Tab | Expand the latest tool result. |
-| F1 / Escape | Open / close help; Escape cancels an open chooser. |
-| F2 | Open provider setup while keeping your draft. |
+| Shift+Up / Shift+Down, mouse wheel | Scroll the conversation a little at a time. |
+| Ctrl+F | Open search. |
+| Ctrl+G | Write the draft in your editor (same as `/editor`). |
+| Ctrl+Space | Clear the screen (same as `/clear`). |
 | Ctrl+L | Switch theme. |
-| Ctrl+C | Stop work and leave chat; cancel active work in ordinary terminal mode. |
+| F1 / Escape | Open / close help; Escape also closes an open panel. |
+| F2 | Open provider setup while keeping your draft. |
+| Ctrl+C | Stop the current request and stay in chat (same as `/cancel`). In ordinary terminal mode it cancels the run. |
+| Ctrl+Q | Leave chat. |
 
 ![Help from the running CHIMERA app](images/chimera-help.png)
+
+*Captured from an earlier 0.1.0 build. The current help lists more commands; the tables above are complete.*
 
 ## Saved work and recovery
 

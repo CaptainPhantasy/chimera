@@ -1,5 +1,7 @@
 # CHIMERA terminal refresh — implementation notes
 
+> **Evidence files are not in this repository.** Paths under `.floyd/` name logs, reports and screenshots saved on the machine that ran these checks. They are kept here as a record of what was checked, not as links.
+
 Completed work dated 2026-10-11, America/Indianapolis. The user's instruction was **Both**: save the supplied guide as a reusable skill and apply it to the current terminal screen.
 
 ## Delivered
@@ -26,24 +28,24 @@ Final executable: `/Volumes/Storage/CHIMERA/.floyd/ratatui-refresh/verified/chim
 
 SHA-256: `61dc4ceedfbbe7421549fed7c0156fbef5466c04fff179c66db886a63a834b2f`.
 
-The saved executable is a byte-identical copy of the tested `.floyd/ratatui-refresh/target/debug/chimera`. Source hashes are recorded in [tested-source-hashes.json](.floyd/ratatui-refresh/tested-source-hashes.json). The starting terminal files remain under `.floyd/ratatui-refresh/before/`.
+The saved executable is a byte-identical copy of the tested `.floyd/ratatui-refresh/target/debug/chimera`. Source hashes are recorded in tested-source-hashes.json (`.floyd/ratatui-refresh/tested-source-hashes.json`). The starting terminal files remain under `.floyd/ratatui-refresh/before/`.
 
 | Check | Result | Evidence |
 | --- | --- | --- |
-| `cargo fmt --package chimera-tui --check` | Pass | [format log](.floyd/ratatui-refresh/format.log) |
-| `cargo clippy --locked --offline -p chimera-tui --all-targets --no-deps -- -D warnings` | Pass | [Clippy log](.floyd/ratatui-refresh/clippy.log) |
-| `cargo test --locked --offline -p chimera-tui` | 70 passed; 0 failed | [test log](.floyd/ratatui-refresh/unit-tests.log) |
-| `cargo build --locked --offline -p chimera-cli` | Pass | [build report](.floyd/ratatui-refresh/build-report.json) |
-| Actual executable, `scripts/check-user-flows.py --tui-only` | 105 checks passed | [flow report](.floyd/ratatui-refresh/user-flows-report.json) |
-| Actual terminal modes, error/panic ordering, ownership, narrow help/paste/resize/exit | 48 checks passed | [cleanup report](.floyd/ratatui-refresh/lifecycle-i7871tsw/check-report.json) |
+| `cargo fmt --package chimera-tui --check` | Pass | format log (`.floyd/ratatui-refresh/format.log`) |
+| `cargo clippy --locked --offline -p chimera-tui --all-targets --no-deps -- -D warnings` | Pass | Clippy log (`.floyd/ratatui-refresh/clippy.log`) |
+| `cargo test --locked --offline -p chimera-tui` | 70 passed; 0 failed | test log (`.floyd/ratatui-refresh/unit-tests.log`) |
+| `cargo build --locked --offline -p chimera-cli` | Pass | build report (`.floyd/ratatui-refresh/build-report.json`) |
+| Actual executable, `scripts/check-user-flows.py --tui-only` | 105 checks passed | flow report (`.floyd/ratatui-refresh/user-flows-report.json`) |
+| Actual terminal modes, error/panic ordering, ownership, narrow help/paste/resize/exit | 48 checks passed | cleanup report (`.floyd/ratatui-refresh/lifecycle-i7871tsw/check-report.json`) |
 
 The tests used isolated folders and a controlled local model service. Approval tests performed their allowed writes only inside the disposable test folder. No hosted model request was made. The cleanup probe used the actual final `chimera_tui` library; it did not replace the production cleanup code with a mock.
 
-The live read-only preview at `http://127.0.0.1:18762/` launches the identified saved executable. [Preview identity](.floyd/ratatui-refresh/preview-launch.json) records its process, hash, and intentionally unconfigured model. Launching without a request makes no model call. Use the saved executable with `tui` in a normal terminal for keyboard input; the browser preview intentionally does not accept input.
+The live read-only preview at `http://127.0.0.1:18762/` launches the identified saved executable. Preview identity (`.floyd/ratatui-refresh/preview-launch.json`) records its process, hash, and intentionally unconfigured model. Launching without a request makes no model call. Use the saved executable with `tui` in a normal terminal for keyboard input; the browser preview intentionally does not accept input.
 
-Visual inspection covered the live preview at 1440×900 and 390×844 pixels, and actual saved terminal output for light/dark chat, full and narrow help, long input, tool details, long answers, and errors. Screens are in [.floyd/ratatui-refresh/screens/](.floyd/ratatui-refresh/screens/), plus [desktop](.floyd/ratatui-refresh/desktop-1440x900.jpg) and [narrow](.floyd/ratatui-refresh/mobile-390x844.jpg) captures. The terminal tests also exercised 40×12, 66×15, 80×24, 100×30, and 160×45 cells. Automated cell checks include tiny input and cursor bounds.
+Visual inspection covered the live preview at 1440×900 and 390×844 pixels, and actual saved terminal output for light/dark chat, full and narrow help, long input, tool details, long answers, and errors. Screens are in `.floyd/ratatui-refresh/screens`, plus desktop (`.floyd/ratatui-refresh/desktop-1440x900.jpg`) and narrow (`.floyd/ratatui-refresh/mobile-390x844.jpg`) captures. The terminal tests also exercised 40×12, 66×15, 80×24, 100×30, and 160×45 cells. Automated cell checks include tiny input and cursor bounds.
 
-Command suggestions were also captured from the final executable at 40×12, 66×15, and 80×24 cells in both themes. Visual review checked the narrow dark screen, compact dark menu, and full light menu: the smallest screen deliberately hides suggestions to preserve the message box; the other two show three and five complete choices. All three sessions exited cleanly and restored their terminal modes. [Capture report](.floyd/ratatui-refresh/suggestions-r_n8cqcf/capture-report.json).
+Command suggestions were also captured from the final executable at 40×12, 66×15, and 80×24 cells in both themes. Visual review checked the narrow dark screen, compact dark menu, and full light menu: the smallest screen deliberately hides suggestions to preserve the message box; the other two show three and five complete choices. All three sessions exited cleanly and restored their terminal modes. Capture report (`.floyd/ratatui-refresh/suggestions-r_n8cqcf/capture-report.json`).
 
 ## Corrections and limits
 
@@ -57,7 +59,7 @@ The supplied guide was adapted to this existing workspace: no `cargo init`, no d
 
 There is no unresolved documentation gap for the interfaces changed here. A live model account, physical keyboard behavior in every native terminal, other operating systems, forced-kill recovery, full-workspace diagnostics, and overall beta readiness were not tested by this task. The controlled test service and browser wrapper do not prove those results. The knowledgebase's source-level lifecycle note predates the final runtime tests; the passing runtime evidence is linked above.
 
-The [final evidence check](.floyd/ratatui-refresh/final-verification.json) ties the passing reports to the unchanged final source, executable, library, documents, and saved screenshots. The blueprint retains its original review state as history and identifies the review that was completed before implementation.
+The final evidence check (`.floyd/ratatui-refresh/final-verification.json`) ties the passing reports to the unchanged final source, executable, library, documents, and saved screenshots. The blueprint retains its original review state as history and identifies the review that was completed before implementation.
 
 ## 2026-10-14: Guided provider setup
 

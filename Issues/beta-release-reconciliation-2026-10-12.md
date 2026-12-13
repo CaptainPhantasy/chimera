@@ -1,5 +1,7 @@
 # CHIMERA — marked beta list and handoff
 
+> **Evidence files are not in this repository.** Paths under `.floyd/` name logs, reports and screenshots saved on the machine that ran these checks. They are kept here as a record of what was checked, not as links.
+
 Reconciled 2026-10-12 UTC by the replacement Codex session. **13 original requirements have recorded Mac acceptance evidence. The other 12 entries distinguish remaining personal-use checks from broader release criteria that are now out of scope. Reliable use of the current app for the owner's intended tasks is not yet fully substantiated.**
 
 This is the safe separate status document authorized for the dirty checkout. The [original canonical checklist](beta-release-todo.md), its full requirement/test wording, [original review](../SSOT/beta-readiness-2026-10-11.md), and [previous implementation report](../SSOT/beta-implementation-2026-10-11.md) are preserved. Original IDs remain unchanged. This reconciliation governs the current Mac handoff; historical statements that Android remains required do not govern this task.
@@ -82,18 +84,18 @@ The saved logs and JSON results below were read in this session. Counts were rec
 
 | Label | Exact retained evidence | Observed result |
 |---|---|---|
-| R-tests | [workspace test log](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/02-workspace-tests.log) | Summed runner results: 347 passed, 0 failed, 3 ignored; receipt records exit 0. |
-| R-flows | [first public result rows](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/tmp/chimera-user-flows-n4hujvi3/check-report.json), [second rows](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/tmp/chimera-user-flows-08ydzxw1/check-report.json) | Each has 300/300 `pass: true`, `failure: null`; cleanup rows finished. |
-| R-browser | [real Chrome log](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/13-real-browser.log) | `test result: ok. 3 passed; 0 failed`. |
-| R-startup | [startup report](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-startup-cancel-i7nv4ygg/report.json) | 40 passing expected interruption/failure cases. |
-| R-prompts | [approval/restore report](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-prompt-check-iyp6e6_z/report.json) | 11/11 `passed: true`; expected application exit 1 is not a test failure. |
-| R-local | [local-control report](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-local-flows-7q1t578m/report.json) | 33/33 `passed: true`. |
-| R-install | [package lifecycle report](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/install-check/report.json) | `pass: true`, 19 result rows; boundary explicitly isolated HOME/controlled model. |
-| R-release | [release report](../.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/verification.json) | Retained source hash matches; both binary hashes and archive hash match. Both build commands recorded exit 0. |
-| T-build | [terminal build report](../.floyd/ratatui-refresh/build-report.json), [70-test log](../.floyd/ratatui-refresh/unit-tests.log) | Four commands recorded exit 0; 70 passed, 0 failed. |
-| T-flows | [terminal flow report](../.floyd/ratatui-refresh/user-flows-report.json), [runner log](../.floyd/ratatui-refresh/user-flows.log) | 105/105 `pass: true`, `failure: null`, `tui_only: true`. |
-| T-lifecycle | [terminal lifecycle report](../.floyd/ratatui-refresh/lifecycle-i7871tsw/check-report.json) | 48/48 passing; linked library hash matches. Earlier failed helper reports remain preserved and are not counted as passes. |
-| T-identity | [refresh verification](../.floyd/ratatui-refresh/final-verification.json), [source manifest](../.floyd/ratatui-refresh/tested-source-hashes.json) | All 72 source hashes and all 26 artifact hashes match current files; both debug/verified binaries match. |
+| R-tests | workspace test log (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/02-workspace-tests.log`) | Summed runner results: 347 passed, 0 failed, 3 ignored; receipt records exit 0. |
+| R-flows | first public result rows (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/tmp/chimera-user-flows-n4hujvi3/check-report.json`), second rows (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/tmp/chimera-user-flows-08ydzxw1/check-report.json`) | Each has 300/300 `pass: true`, `failure: null`; cleanup rows finished. |
+| R-browser | real Chrome log (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/13-real-browser.log`) | `test result: ok. 3 passed; 0 failed`. |
+| R-startup | startup report (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-startup-cancel-i7nv4ygg/report.json`) | 40 passing expected interruption/failure cases. |
+| R-prompts | approval/restore report (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-prompt-check-iyp6e6_z/report.json`) | 11/11 `passed: true`; expected application exit 1 is not a test failure. |
+| R-local | local-control report (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/chimera-local-flows-7q1t578m/report.json`) | 33/33 `passed: true`. |
+| R-install | package lifecycle report (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/install-check/report.json`) | `pass: true`, 19 result rows; boundary explicitly isolated HOME/controlled model. |
+| R-release | release report (`.floyd/releases/verify-16cb7100-21b2-427a-bb32-b6584f68536b/verification.json`) | Retained source hash matches; both binary hashes and archive hash match. Both build commands recorded exit 0. |
+| T-build | terminal build report (`.floyd/ratatui-refresh/build-report.json`), 70-test log (`.floyd/ratatui-refresh/unit-tests.log`) | Four commands recorded exit 0; 70 passed, 0 failed. |
+| T-flows | terminal flow report (`.floyd/ratatui-refresh/user-flows-report.json`), runner log (`.floyd/ratatui-refresh/user-flows.log`) | 105/105 `pass: true`, `failure: null`, `tui_only: true`. |
+| T-lifecycle | terminal lifecycle report (`.floyd/ratatui-refresh/lifecycle-i7871tsw/check-report.json`) | 48/48 passing; linked library hash matches. Earlier failed helper reports remain preserved and are not counted as passes. |
+| T-identity | refresh verification (`.floyd/ratatui-refresh/final-verification.json`), source manifest (`.floyd/ratatui-refresh/tested-source-hashes.json`) | All 72 source hashes and all 26 artifact hashes match current files; both debug/verified binaries match. |
 | Skill | `/Users/floyd/.codex/skills/chimera-ratatui-expert/SKILL.md` | Present, read, SHA-256 `00ff29669960ddaa2a737cfbd85711e213247c98ff373fb47aa2fdccbf4571dc`; matches T-identity. This credits the saved reusable skill, not a fresh skill evaluation. |
 
 There are two distinct deliverables:

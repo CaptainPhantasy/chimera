@@ -4,6 +4,11 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ## [Unreleased]
 
+### Security
+
+- **Dependencies updated.** The locked versions of `rustls`, `rustls-webpki`, `webpki-roots`, `tokio`, `serde_json`, `anyhow`, `url`, `crossbeam-epoch` and the `quinn` crates in 0.1.0-beta had published advisories; all are moved to versions without them. Three notices remain and are tracked in `.github/workflows/advisories.yml`: `lru` 0.12 (two soundness advisories, pinned by `ratatui` 0.29), and `paste` and `chrono`, which are marked unmaintained.
+- **CI now checks every locked dependency against the RustSec advisory database** on each change and weekly, and fails on any advisory not explicitly listed.
+
 ### Changed
 
 - **Less asking.** Two new autonomy levels let work inside the project run without a prompt: `edits` for file changes, and `high` for file changes and sandboxed commands. Set one with `chimera autonomy set`, `/auto` in chat or `/permissions`. The starting level is still `medium`. The sandbox, deny rules, read-only, PLAN mode and rewind snapshots all still apply, and anything that reaches outside the project still asks.

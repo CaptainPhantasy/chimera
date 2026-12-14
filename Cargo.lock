@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-api"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-browser"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-cli"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-comms"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-config"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "chimera-llm",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-core"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-creatures"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-eval"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-llm"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-mcp"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-memory"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-mobile"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-sandbox"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-session"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-shell"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -451,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-tools"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-trace"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-tui"
-version = "0.1.0-beta"
+version = "0.1.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",

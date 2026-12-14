@@ -2,7 +2,7 @@
 
 **One shell. Many creatures. Actual work.**
 
-CHIMERA 0.1.0-beta · Documentation reviewed 14 October 2026, updated 13 December 2026.
+CHIMERA 0.1.0-beta.1 · Documentation reviewed 14 October 2026, updated 14 December 2026.
 
 Built in **Floyds Labs**. Fueled by caffeine, stubbornness, and the belief that your tools should earn their place on your machine.
 

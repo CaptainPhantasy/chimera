@@ -4,7 +4,7 @@ Reviewed 14 October 2026. Chat commands updated 13 December 2026.
 
 [README](../README.md) · [Quick start](QUICKSTART.md) · [User manual](USER_MANUAL.md)
 
-For CHIMERA 0.1.0-beta. Run terminal commands from your project folder. `chimera` means the installed program or its full path. Replace uppercase names such as `SESSION_ID` with real values shown by the app. Quoted text is your request.
+For CHIMERA 0.1.0-beta.1. Run terminal commands from your project folder. `chimera` means the installed program or its full path. Replace uppercase names such as `SESSION_ID` with real values shown by the app. Quoted text is your request.
 
 ## The everyday set
 

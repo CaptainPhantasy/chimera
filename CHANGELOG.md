@@ -4,6 +4,10 @@ All notable changes to CHIMERA are recorded here. Versions follow the workspace 
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-14
+
+A dependency security update of 0.1.0-beta. The "Security" entries are new in this build. The "Changed", "Added" and "Fixed" entries were already in the 0.1.0-beta archive, which was built after they were merged; they are listed here because that build's notes below did not include them.
+
 ### Security
 
 - **Dependencies updated.** The locked versions of `rustls`, `rustls-webpki`, `webpki-roots`, `tokio`, `serde_json`, `anyhow`, `url`, `crossbeam-epoch` and the `quinn` crates in 0.1.0-beta had published advisories; all are moved to versions without them. Three notices remain and are tracked in `.github/workflows/advisories.yml`: `lru` 0.12 (two soundness advisories, pinned by `ratatui` 0.29), and `paste` and `chrono`, which are marked unmaintained.

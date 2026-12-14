@@ -1,3 +1,5 @@
+![CHIMERA — one shell, many creatures, actual work; a lion, a goat, and a serpent gathered around a terminal](docs/images/chimera-social-preview.jpg)
+
 # CHIMERA
 
 **One shell. Many creatures. Actual work.**

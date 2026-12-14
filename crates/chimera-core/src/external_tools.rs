@@ -612,8 +612,10 @@ for line in sys.stdin:
             "actual saved resource"
         );
         normal.shutdown().await.unwrap();
-        let (root, servers, mut options, builtins, actor) = fixture("stall");
-        options.request_timeout = Duration::from_millis(100);
+        // The fixture's one-second timeout also covers starting the server
+        // program. A shorter one made startup itself time out on a busy
+        // machine; the stalled call below still waits ten seconds.
+        let (root, servers, options, builtins, actor) = fixture("stall");
         let approved = startup_actions(&servers, &options, actor).unwrap();
         let adapter = ExternalTools::discover(builtins, servers, options, actor, &approved)
             .await

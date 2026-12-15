@@ -346,42 +346,81 @@ fn diff_lines(result: &str, styles: &Styles) -> Vec<Line<'static>> {
 /// Word-wrap text to a max character width. A word longer than one line is
 /// split so no line can exceed the width; ordinary text breaks between words
 /// so phrases stay readable and searchable on the rendered screen.
+///
+/// Leading whitespace on each source line is preserved, and carried onto every
+/// continuation line of that paragraph, so Python, YAML and indented tool
+/// output keep their structure even when they wrap. Splitting on `' '` would
+/// drop it: an empty first "word" appended to an empty line contributes
+/// nothing, so `if ready:\n    perform_action()` rendered flush left.
 fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(1);
+    let char_width =
+        |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
     let mut result = Vec::new();
     for paragraph in text.split('\n') {
-        let mut line = String::new();
-        let mut columns = 0;
-        for word in paragraph.split(' ') {
-            let word_width: usize = word
-                .chars()
-                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
-                .sum();
-            if !line.is_empty() && columns + 1 + word_width > max_width {
-                result.push(std::mem::take(&mut line));
-                columns = 0;
+        // The indentation is the run of leading whitespace; it is not a word
+        // and must not be consumed by the splitter. It is capped so that even
+        // a very deep indent leaves room for content on every line.
+        let indent_len = paragraph
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(paragraph.len(), |(i, _)| i);
+        let (raw_indent, body) = paragraph.split_at(indent_len);
+        let mut indent_width: usize = raw_indent.chars().map(&char_width).sum();
+        let mut indent = raw_indent;
+        if indent_width >= max_width {
+            // Keep the widest prefix of the indentation that still fits with
+            // one column to spare for a character of content.
+            let mut kept = 0;
+            let mut width = 0;
+            for (i, c) in raw_indent.char_indices() {
+                let w = char_width(c);
+                if width + w >= max_width {
+                    break;
+                }
+                width += w;
+                kept = i + c.len_utf8();
             }
-            if line.is_empty() {
+            indent = &raw_indent[..kept];
+            indent_width = width;
+        }
+        if body.is_empty() {
+            result.push(indent.to_string());
+            continue;
+        }
+        let mut line = String::from(indent);
+        let mut columns = indent_width;
+        for word in body.split(' ').filter(|w| !w.is_empty()) {
+            let word_width: usize = word.chars().map(&char_width).sum();
+            // The separator only exists between words on the same line; the
+            // first word after the indent needs no leading space.
+            let separator = if columns == indent_width { 0 } else { 1 };
+            if columns + separator + word_width > max_width && columns > indent_width {
+                result.push(std::mem::take(&mut line));
+                line.push_str(indent);
+                columns = indent_width;
+            }
+            let separator = if columns == indent_width { 0 } else { 1 };
+            if indent_width + word_width > max_width {
                 // A single word wider than the line must still be broken; the
-                // character loop only runs for that long-word case.
-                if word_width > max_width {
-                    for c in word.chars() {
-                        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                        if columns + width > max_width && !line.is_empty() {
-                            result.push(std::mem::take(&mut line));
-                            columns = 0;
-                        }
-                        line.push(c);
-                        columns += width;
+                // character loop only runs for that long-word case. Each
+                // broken piece restarts at the same indentation.
+                for c in word.chars() {
+                    let width = char_width(c);
+                    if columns + width > max_width && columns > indent_width {
+                        result.push(std::mem::take(&mut line));
+                        line.push_str(indent);
+                        columns = indent_width;
                     }
-                } else {
-                    line.push_str(word);
-                    columns = word_width;
+                    line.push(c);
+                    columns += width;
                 }
             } else {
-                line.push(' ');
+                if separator == 1 {
+                    line.push(' ');
+                }
                 line.push_str(word);
-                columns += 1 + word_width;
+                columns += separator + word_width;
             }
         }
         result.push(line);
@@ -548,6 +587,50 @@ mod tests {
     fn wrap_text_handles_newlines() {
         let lines = wrap_text("line one\nline two", 80);
         assert_eq!(lines.len(), 2);
+    }
+
+    /// WHAT: indented lines keep their leading spaces when the text fits the width.
+    /// WHY: Python, YAML and tool output are unreadable once indentation is
+    /// stripped, and the old splitter on ' ' dropped every leading space
+    /// because an empty first word was appended to an empty line.
+    /// PASS: `if ready:\n    perform_action()` renders the second line indented.
+    #[test]
+    fn wrap_text_preserves_leading_whitespace() {
+        let lines = wrap_text("if ready:\n    perform_action()", 80);
+        assert_eq!(lines, vec!["if ready:", "    perform_action()"]);
+        let deep = wrap_text("a\n        b\n  c", 80);
+        assert_eq!(deep, vec!["a", "        b", "  c"]);
+        // Indentation plus a wide word still wraps, with the indent carried.
+        let wrapped = wrap_text("    one two three", 11);
+        assert_eq!(wrapped, vec!["    one two", "    three"]);
+        // A long word after an indent is broken across lines and every piece
+        // restarts at the same indent, without any line exceeding the width.
+        let broken = wrap_text("   abcdefghijklmnopqrstuvwxyz", 10);
+        assert!(broken.len() > 1);
+        for line in &broken {
+            assert!(line.len() <= 10, "line '{line}' exceeds the width");
+            assert!(line.starts_with("   "), "broken piece lost its indent: {line:?}");
+        }
+        // An indent wider than the line is itself trimmed to the width.
+        let huge = wrap_text("              x", 5);
+        for line in &huge {
+            assert!(line.len() <= 5, "line '{line}' exceeds the width");
+        }
+    }
+
+    /// WHAT: a user message shows the indentation the user typed.
+    /// WHY: the finding was observed on screen, not only in the helper.
+    /// PASS: the rendered user lines carry the four leading spaces.
+    #[test]
+    fn user_message_renders_leading_indentation() {
+        let styles = Styles::dark();
+        let msg = Message::User {
+            text: "if ready:\n    perform_action()".into(),
+        };
+        let lines = msg.to_lines(&styles, 80);
+        let text_of = |l: &Line| -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() };
+        let texts: Vec<String> = lines.iter().map(text_of).collect();
+        assert!(texts[2].starts_with("      perform_action()"), "{texts:?}");
     }
 
     #[test]

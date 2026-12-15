@@ -1117,14 +1117,19 @@ impl Tui {
                     &self.input,
                 )
                 .height as usize;
-                // An older page opens at its earliest row so the reader continues
-                // backwards; a newer page opens at its latest so following resumes.
+                // `scroll_offset` is the distance from the BOTTOM of the log
+                // (0 = newest rows visible). An older page must open at its
+                // LATEST rows, the bottom adjoining where the reader came
+                // from, so offset 0; a newer page opens at its EARLIEST rows,
+                // the top, so the maximum offset. The previous logic had these
+                // swapped, so each page opened at its far edge and the very
+                // next scroll crossed another boundary instead of reading on.
                 view.scroll_offset = if newer {
-                    0
-                } else {
                     view.to_lines(&self.styles, self.width)
                         .len()
                         .saturating_sub(height)
+                } else {
+                    0
                 };
                 view.follow = false;
                 self.history_view = Some(view);
@@ -1460,6 +1465,35 @@ impl ScreenSettings {
     fn ready(&self, config: &chimera_config::Config) -> bool {
         self.loaded && config.validate_credentials().is_ok()
     }
+
+    /// Revalidate a project model choice applied on top of the current config.
+    /// After a FAILED initial read this is a no-op that returns the config for
+    /// display only: the failed-read gate stays closed, so an environment
+    /// fallback the owner never chose can never become eligible to run. The
+    /// gate reopens only through `accept` on an explicit successful load.
+    fn apply_project_choice(
+        &mut self,
+        config: chimera_config::Config,
+    ) -> Result<chimera_config::Config> {
+        if !self.loaded {
+            return Ok(config);
+        }
+        self.accept(Ok(config))
+    }
+}
+
+/// The config a `/model NAME` edit applies to: the connection the owner
+/// already chose through `/connect` when one is pending, else the running
+/// config. Building on the running config would overwrite a pending
+/// connection's address and credentials with the old ones.
+fn model_choice(
+    config: &chimera_config::Config,
+    pending: Option<&chimera_config::Config>,
+    model: &str,
+) -> Option<chimera_config::Config> {
+    let mut changed = pending.unwrap_or(config).clone();
+    changed.provider.model = model.trim().into();
+    changed.validate().ok().map(|()| changed)
 }
 
 fn show_setup_needed(tui: &mut Tui) {
@@ -1583,7 +1617,10 @@ async fn run_screen(
             "Project model choice could not be loaded: {error}. Use /models to choose again."
         ));
     }
-    if let Ok(effective) = settings.accept(Ok(config.clone())) {
+    // A project choice is only revalidated after a successful initial load;
+    // after a failed read this returns the fallback untouched and leaves the
+    // gate closed, so no request can run on a config the owner never chose.
+    if let Ok(effective) = settings.apply_project_choice(config.clone()) {
         config = effective;
     }
     tui.status.model = config.provider.model.clone();
@@ -2015,9 +2052,9 @@ async fn run_screen(
                         if argument.is_empty() { tui.log.push(Message::System { text: format!("Current model: {}. Use /models to list this service's models and save a default.", config.provider.model), kind: SystemKind::Info }); }
                         else if !settings.ready(&config) { show_setup_needed(&mut tui); }
                         else {
-                            let mut changed = config.clone();
-                            changed.provider.model = argument.trim().into();
-                            if changed.validate().is_ok() {
+                            // Build on a pending connection so /model never
+                            // reverts the address and credentials /connect saved.
+                            if let Some(changed) = model_choice(&config, pending_config.as_ref(), argument) {
                                 if active.is_some() { pending_config = Some(changed); tui.notice("Model selected for the next request. Current work keeps its existing model."); continue; }
                                 config = changed;
                                 if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
@@ -2876,5 +2913,244 @@ mod human_workflow_tests {
             .any(|m| m.plain_text().contains("history row 000")));
         tui.scroll_transcript(false, 10000);
         assert!(tui.history_view.is_none() && tui.log.follow);
+    }
+
+    /// WHAT: crossing a page boundary opens the next page at the adjoining edge.
+    /// WHY: the old offsets were swapped, so an older page opened at its first
+    /// row and the very next upward scroll loaded the page before it, skipping
+    /// the one the reader just asked for; newer pages had the mirror problem.
+    /// A reader who scrolls up wants to land at the bottom of the older page
+    /// (next to where they came from); scrolling down lands at the top of the
+    /// newer page. `scroll_offset` is distance from the bottom, so older=0
+    /// and newer=max.
+    /// PASS: the older page opens at offset 0 and the next up-scroll stays in
+    /// it; the newer page opens at its max offset and the next down-scroll
+    /// stays in it.
+    #[tokio::test]
+    async fn reviewfix_p2_adjacent_pages_open_at_the_adjoining_edge() {
+        let root = std::env::temp_dir().join(format!("chimera-page-edge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut tui = tui();
+        tui.attach_scrollback(&root);
+        // 250 short messages against a 100-message live window: 150 archived,
+        // which is one full page (100) plus a half page, so the reader can
+        // stand on a middle page and cross a boundary in either direction.
+        for i in 0..250 {
+            tui.log.push(Message::User {
+                text: format!("history row {i:03}"),
+            });
+        }
+        assert_eq!(tui.log.archive.as_ref().unwrap().count, 150);
+        // Scroll to the top of the live log; the next upward scroll crosses
+        // into the newest archived page (rows 050..149).
+        let limit = tui.scroll_limit();
+        tui.log.scroll_offset = limit;
+        tui.log.follow = false;
+        tui.scroll_transcript(true, 1);
+        drain_history(&mut tui).await;
+        let older = tui.history_view.as_ref().expect("older page must open");
+        let older_limit = tui.scroll_limit();
+        assert!(
+            older.messages.iter().any(|m| m.plain_text().contains("history row 149")),
+            "the first older page must hold the rows adjoining the live log"
+        );
+        // scroll_offset is the distance from the BOTTOM, so 0 is the bottom.
+        assert_eq!(
+            older.scroll_offset, 0,
+            "FAIL: an older page must open at its LATEST rows (the bottom, adjoining where the reader came from)"
+        );
+        // Landing at the bottom means the reader is NOT yet at the oldest row,
+        // so the next upward scroll reads WITHIN this page instead of loading
+        // the one before it. That is the symptom the finding describes.
+        assert!(older_limit > 0, "the test page must be taller than the viewport");
+        tui.scroll_transcript(true, 1);
+        assert!(
+            tui.history_job.is_none(),
+            "FAIL: one upward scroll from the bottom of an older page must not skip to the previous page"
+        );
+        assert_eq!(
+            tui.history_view.as_ref().unwrap().scroll_offset,
+            1,
+            "the reader must move up one row inside the same page"
+        );
+        // Walk to the top of this page; the next upward scroll then opens the
+        // oldest page (rows 000..049) at its bottom too.
+        tui.scroll_transcript(true, older_limit);
+        assert_eq!(tui.history_view.as_ref().unwrap().scroll_offset, older_limit);
+        tui.scroll_transcript(true, 1);
+        drain_history(&mut tui).await;
+        let oldest = tui.history_view.as_ref().expect("oldest page must open");
+        assert!(oldest.messages.iter().any(|m| m.plain_text().contains("history row 000")));
+        assert_eq!(
+            oldest.scroll_offset, 0,
+            "FAIL: every older page must open at its latest rows"
+        );
+        // Scroll down past the bottom of the oldest page: the newer page
+        // (rows 050..149) opens, and it must open at its TOP so the reader
+        // walks forward through it instead of skipping to its end.
+        tui.scroll_transcript(false, 1);
+        drain_history(&mut tui).await;
+        let newer_limit = tui.scroll_limit();
+        let Some(newer) = tui.history_view.as_ref() else {
+            panic!("the newer page must open before returning to live output");
+        };
+        assert!(
+            newer.messages.iter().any(|m| m.plain_text().contains("history row 050")),
+            "the newer page must hold the rows between the oldest page and the live log"
+        );
+        assert_eq!(
+            newer.scroll_offset, newer_limit,
+            "FAIL: a newer page must open at its EARLIEST rows (the top)"
+        );
+        // From the top of the newer page, one downward scroll stays in page.
+        tui.scroll_transcript(false, 1);
+        assert!(tui.history_job.is_none(), "one downward scroll must not leave the newer page");
+        assert_eq!(tui.history_view.as_ref().unwrap().scroll_offset, newer_limit - 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn drain_history(tui: &mut Tui) {
+        for _ in 0..400 {
+            tui.poll_history().await;
+            if tui.history_job.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the history read never finished");
+    }
+
+    /// WHAT: direct proof for the P1 — with CHIMERA_CONFIG pointing at a
+    /// missing file and OPENAI_API_KEY set, a project choice applied at
+    /// startup never makes the environment fallback runnable.
+    /// WHY: this is the exact scenario the finding names. `load()` fails,
+    /// `unwrap_or_default()` yields a default config, and the old second
+    /// `accept(Ok(..))` re-applied the environment, validated via the dummy
+    /// OPENAI_API_KEY, and flipped `loaded` to true — so a request (even a
+    /// command-line objective) would have been sent to the default provider.
+    /// PASS: `settings.ready(&config)` is false after the project choice,
+    /// which is the exact gate the Submit path consults before launching.
+    /// Ignored by default because it sets process environment; run with
+    /// `--ignored --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn reviewfix_p1_proof_missing_config_with_env_key_never_runs() {
+        let missing = std::env::temp_dir().join(format!("chimera-p1-proof-missing-{}.json", uuid::Uuid::new_v4()));
+        assert!(!missing.exists());
+        // Save and restore so the process is left exactly as found.
+        let had_config = std::env::var_os("CHIMERA_CONFIG");
+        let had_key = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("CHIMERA_CONFIG", &missing);
+        std::env::set_var("OPENAI_API_KEY", "dummy-key-for-proof");
+        let restore = {
+            struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    match &self.0 { Some(v) => std::env::set_var("CHIMERA_CONFIG", v), None => std::env::remove_var("CHIMERA_CONFIG") }
+                    match &self.1 { Some(v) => std::env::set_var("OPENAI_API_KEY", v), None => std::env::remove_var("OPENAI_API_KEY") }
+                }
+            }
+            Restore(had_config, had_key)
+        };
+        // --- The real startup sequence from run_screen ---
+        let mut settings = ScreenSettings::new(None);
+        let load_result = settings.load();
+        assert!(load_result.is_err(), "the missing config must fail the read");
+        let mut config = load_result.unwrap_or_default();
+        assert!(!settings.loaded);
+        // Precondition — the trap: once the environment is applied, the
+        // fallback IS runnable. This is what the old second `accept(Ok(..))`
+        // did, and it set `loaded = true` too (verified by reproduction).
+        let mut trap = config.clone();
+        trap.apply_process_environment().unwrap();
+        assert!(trap.validate_credentials().is_ok(), "precondition: OPENAI_API_KEY must make the fallback runnable");
+        assert_eq!(trap.provider.base_url, "https://api.openai.com/v1");
+        // The project choice, then the runner's revalidation through the gate.
+        let mut after_project = config.clone();
+        after_project.provider.model = "project-model".into();
+        config = settings.apply_project_choice(after_project).unwrap();
+        assert!(!settings.loaded, "FAIL: loaded must stay false after a failed read + project choice");
+        // The fallback is returned untouched: no environment was re-applied,
+        // so no key was smuggled in and the Submit gate refuses the request.
+        assert!(config.provider.api_key.is_empty(), "no key must be applied after a failed read");
+        // This is the exact expression at the Submit gate.
+        assert!(!settings.ready(&config), "FAIL: the Submit gate must refuse to launch a request");
+        drop(restore);
+    }
+
+    /// WHAT: `/model NAME` while a request runs builds on the pending connection.
+    /// WHY: `/connect` during a request stores the chosen connection in
+    /// `pending_config`; `/model` then cloned the *running* config and
+    /// overwrote it, silently reverting the new address and credentials.
+    /// PASS: after both choices the pending config keeps the new connection
+    /// and carries the requested model.
+    #[test]
+    fn reviewfix_p2_model_choice_keeps_the_pending_connection() {
+        let mut config = chimera_config::Config::default();
+        config.provider.model = "running-model".into();
+        config.provider.base_url = "http://running.invalid/v1".into();
+        config.provider.name = "running-service".into();
+        // The owner picked a different connection through /connect.
+        let mut connection = config.clone();
+        connection.provider.base_url = "http://chosen.invalid/v1".into();
+        connection.provider.name = "chosen-service".into();
+        let pending_config = Some(connection);
+        // The /model handler's edit, through the real code path.
+        let changed = model_choice(&config, pending_config.as_ref(), "requested-model");
+        let pending = changed.as_ref().expect("the model choice must produce a pending config");
+        assert_eq!(pending.provider.base_url, "http://chosen.invalid/v1");
+        assert_eq!(pending.provider.name, "chosen-service");
+        assert_eq!(pending.provider.model, "requested-model");
+        // And the running request is untouched.
+        assert_eq!(config.provider.model, "running-model");
+        assert_eq!(config.provider.base_url, "http://running.invalid/v1");
+        // With no pending connection the edit applies to the running config.
+        let direct = model_choice(&config, None, "direct-model").unwrap();
+        assert_eq!(direct.provider.model, "direct-model");
+        assert_eq!(direct.provider.base_url, "http://running.invalid/v1");
+    }
+
+    /// WHAT: a project choice applied after a FAILED settings load never
+    /// makes the environment fallback eligible to run.
+    /// WHY: `settings.load().unwrap_or_default()` leaves an env-derived config
+    /// in `config`; re-accepting it after `apply_project` flipped `loaded`
+    /// back to true, so a request (even a command-line objective) could run
+    /// against a provider the owner never chose while the screen said SETUP.
+    /// PASS: `loaded` stays false and `ready` is false after the project
+    /// choice is applied to the fallback.
+    #[test]
+    fn reviewfix_p1_failed_load_stays_failed_after_project_choice() {
+        let mut settings = ScreenSettings::new(None);
+        // The failing read (missing or malformed CHIMERA_CONFIG): the gate
+        // must latch and stay latched.
+        assert!(settings.accept(Err(anyhow::anyhow!("missing config"))).is_err());
+        assert!(!settings.loaded);
+        // The env fallback the runner holds in `config` after
+        // `load().unwrap_or_default()`, with the project choice applied on
+        // top of it. With OPENAI_API_KEY in the environment this validates.
+        let mut after_project = chimera_config::Config::default();
+        after_project.provider.base_url = "http://127.0.0.1:12434/v1".into();
+        after_project.provider.model = "project-model".into();
+        // The runner's project-choice step, through the real gate.
+        let effective = settings.apply_project_choice(after_project);
+        assert!(
+            !settings.loaded,
+            "FAIL: a failed settings load must stay failed after a project choice"
+        );
+        // The config is still returned for display, but it is not runnable.
+        let effective = effective.expect("the choice is returned for the status bar");
+        assert!(!settings.ready(&effective));
+        assert_eq!(effective.provider.model, "project-model");
+        // Only an explicit successful load re-arms the gate.
+        let mut repaired = chimera_config::Config::default();
+        repaired.provider.base_url = "http://127.0.0.1:12434/v1".into();
+        let loaded = settings.accept(Ok(repaired)).unwrap();
+        assert!(settings.ready(&loaded));
+        // And now a project choice is honoured normally.
+        let mut chosen = loaded.clone();
+        chosen.provider.model = "later-choice".into();
+        let effective = settings.apply_project_choice(chosen).unwrap();
+        assert!(settings.ready(&effective));
+        assert_eq!(effective.provider.model, "later-choice");
     }
 }

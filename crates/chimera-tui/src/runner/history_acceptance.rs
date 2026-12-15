@@ -70,8 +70,15 @@ async fn reviewfix_08_archive_reads_leave_the_workspace_responsive() {
     })
     .await
     .expect("background page read must finish");
+    // The page loads rows 050..149 and, since the review fix, opens at its
+    // LATEST rows (the bottom, adjoining the live log the reader scrolled
+    // from), so the page header at the top is scrolled out of view. The old
+    // assertion looked for "Earlier transcript", which only passed because the
+    // page wrongly opened at its first row — the very bug the finding names.
+    // The real intent is "the loaded page is rendered", which the last
+    // archived row at the adjoining edge proves just as well.
     assert!(
-        visible(&tui).contains("Earlier transcript") && tui.input.buffer == "UNSENT_WORK!",
+        visible(&tui).contains("ARCHIVED_DIAGNOSTIC_149") && tui.input.buffer == "UNSENT_WORK!",
         "PASS only when history results are visible and the developer's draft remains intact"
     );
     std::fs::remove_dir_all(root).unwrap();

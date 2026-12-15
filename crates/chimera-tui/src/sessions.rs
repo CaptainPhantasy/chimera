@@ -623,11 +623,18 @@ impl Sessions {
                     conversations
                         .iter()
                         .map(|c| {
+                            // Carry the matched query, as `Conversation::choice`
+                            // does for the session list: a conversation found
+                            // only through a later message has a query that
+                            // appears in neither its label nor its preview, so
+                            // without this `Dialog::matching` would filter the
+                            // row out and the reader could not select it.
                             Choice::new(
                                 c.label.clone(),
                                 c.preview.clone(),
                                 format!("sessions:manage:{}", c.id),
                             )
+                            .with_search_text(c.search_text.clone())
                         })
                         .collect()
                 } else {
@@ -1185,6 +1192,60 @@ mod tests {
         let dialog = dialog.unwrap();
         assert!(dialog.note.contains("No active conversations"));
         assert!(rows(&dialog).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WHAT: in Manage conversations, a search that matches only a later
+    /// message still shows the conversation it found.
+    /// WHY: `list_matching` kept the conversation because of the match, but
+    /// the manage rows dropped `search_text`, so `Dialog::matching` filtered
+    /// the query out of the label/preview and the row vanished before the
+    /// reader could rename or remove it.
+    /// PASS: after typing the body-only query, Enter targets `sessions:manage:<id>`.
+    #[tokio::test]
+    async fn manage_keeps_conversations_found_only_in_later_messages() {
+        let root = temp_root();
+        let id = seed(&root, "Routine title", chrono::Utc::now()).await;
+        let store = FileSessionStore::new(root.clone());
+        store
+            .append_event(
+                id,
+                SessionEvent::Custom {
+                    key: "messages".into(),
+                    payload: serde_json::json!([
+                        {"role": "user", "content": "first turn"},
+                        {"role": "assistant", "content": "the zephyr workaround worked"}
+                    ]),
+                },
+            )
+            .await
+            .unwrap();
+        let mut sessions = Sessions::default();
+        let mut dialog = Some(sessions.open(root.clone()));
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, "sessions:manage").await;
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        // Drive the real search path: a query typed into the chooser.
+        let current = dialog.as_mut().unwrap();
+        if let Body::Choices { search, .. } = &mut current.body {
+            search.push_str("zephyr workaround");
+        } else {
+            panic!("expected the manage chooser");
+        }
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        let current = dialog.as_mut().unwrap();
+        if let Body::Choices { rows, .. } = &current.body {
+            assert!(
+                rows.iter().any(|row| row.action == format!("sessions:manage:{id}")),
+                "FAIL: the manage list dropped the conversation the search found"
+            );
+        } else {
+            panic!("expected the manage chooser after searching");
+        }
+        assert!(matches!(
+            current.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Outcome::Action(ref action, _) if *action == format!("sessions:manage:{id}")
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
     /// WHAT: an older conversation used most recently is first in the chooser.

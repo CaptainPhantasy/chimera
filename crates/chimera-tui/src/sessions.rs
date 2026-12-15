@@ -786,7 +786,8 @@ mod tests {
             .join(format!("sessions-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("external project fixture must be writable");
         // Storage reports canonical paths; compare like with like.
-        root.canonicalize().expect("external project fixture must resolve")
+        root.canonicalize()
+            .expect("external project fixture must resolve")
     }
 
     async fn choose_action(sessions: &mut Sessions, dialog: &mut Option<Dialog>, wanted: &str) {
@@ -1236,7 +1237,8 @@ mod tests {
         let current = dialog.as_mut().unwrap();
         if let Body::Choices { rows, .. } = &current.body {
             assert!(
-                rows.iter().any(|row| row.action == format!("sessions:manage:{id}")),
+                rows.iter()
+                    .any(|row| row.action == format!("sessions:manage:{id}")),
                 "FAIL: the manage list dropped the conversation the search found"
             );
         } else {

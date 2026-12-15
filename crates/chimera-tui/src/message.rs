@@ -354,8 +354,7 @@ fn diff_lines(result: &str, styles: &Styles) -> Vec<Line<'static>> {
 /// nothing, so `if ready:\n    perform_action()` rendered flush left.
 fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(1);
-    let char_width =
-        |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    let char_width = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
     let mut result = Vec::new();
     for paragraph in text.split('\n') {
         // The indentation is the run of leading whitespace; it is not a word
@@ -609,7 +608,10 @@ mod tests {
         assert!(broken.len() > 1);
         for line in &broken {
             assert!(line.len() <= 10, "line '{line}' exceeds the width");
-            assert!(line.starts_with("   "), "broken piece lost its indent: {line:?}");
+            assert!(
+                line.starts_with("   "),
+                "broken piece lost its indent: {line:?}"
+            );
         }
         // An indent wider than the line is itself trimmed to the width.
         let huge = wrap_text("              x", 5);

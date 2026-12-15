@@ -3,7 +3,7 @@
 //! Lists every saved conversation newest-first with title, date and preview,
 //! and resumes the chosen one in place; the unsent draft stays in the input.
 
-use crate::dialog::{Choice, Dialog};
+use crate::dialog::{Choice, Dialog, Field};
 use anyhow::{Context, Result};
 use chimera_core::runtime::SavedSession;
 use chimera_session::{FileSessionStore, SessionEvent, SessionMeta, SessionState, SessionStore};
@@ -44,6 +44,14 @@ impl Conversation {
     fn from_state(state: &SessionState, root: &std::path::Path, archived: bool) -> Self {
         let mut conversation = Self::new(state.id, &state.meta);
         conversation.archived = archived;
+        // Order by activity recorded in the conversation itself. A file's
+        // modification time only means "when this record was last written", so
+        // it must not outrank the real creation/activity time of a stored
+        // conversation: copying, restoring or seeding a record resets it.
+        let had_activity = state
+            .events
+            .iter()
+            .any(|event| !matches!(event, SessionEvent::Created { .. }));
         let parent = root.join(".chimera").join("sessions");
         let path = if archived {
             parent.join("archived")
@@ -51,8 +59,10 @@ impl Conversation {
             parent
         }
         .join(format!("{}.json", state.id));
-        if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) {
-            conversation.last_activity = conversation.last_activity.max(modified.into());
+        if had_activity {
+            if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) {
+                conversation.last_activity = conversation.last_activity.max(modified.into());
+            }
         }
         for event in &state.events {
             if let SessionEvent::Custom { payload, .. } = event {
@@ -101,6 +111,8 @@ impl Conversation {
 enum OperationResult {
     Opened(SavedSession),
     Archived,
+    Renamed,
+    Quarantined(uuid::Uuid, PathBuf),
 }
 
 /// A conversation listing request that runs while the chat screen keeps drawing.
@@ -109,15 +121,26 @@ pub struct Sessions {
     root: Option<PathBuf>,
     archived: bool,
     query: String,
+    managing: bool,
+    removed_session: Option<uuid::Uuid>,
+    feedback: Option<String>,
+    labels: std::collections::HashMap<uuid::Uuid, String>,
     job: Option<tokio::task::JoinHandle<Result<Vec<Conversation>>>>,
     resume_job: Option<tokio::task::JoinHandle<Result<OperationResult>>>,
     owned_view: Option<(uuid::Uuid, bool)>,
 }
 
 impl Sessions {
+    /// Notify the runner after removing loaded work so its next request starts a fresh conversation.
+    pub fn take_removed_session(&mut self) -> Option<uuid::Uuid> {
+        self.removed_session.take()
+    }
+
     /// Start listing saved conversations and show a waiting panel.
     pub fn open(&mut self, root: PathBuf) -> Dialog {
         self.archived = false;
+        self.managing = false;
+        self.feedback = None;
         self.begin(root, "Loading saved conversations from this project.")
     }
 
@@ -257,12 +280,140 @@ impl Sessions {
     }
 
     /// Start a confirmed choice without blocking input; poll delivers resumed work.
+    #[cfg(test)]
     pub async fn action(
         &mut self,
         action: &str,
         dialog: &mut Option<Dialog>,
     ) -> Result<Option<SavedSession>> {
-        if action == "sessions:archives" || action == "sessions:active" {
+        self.action_values(action, &[], dialog).await
+    }
+
+    /// Process form values from the same chooser path used by keyboard and mouse actions.
+    pub async fn action_values(
+        &mut self,
+        action: &str,
+        values: &[String],
+        dialog: &mut Option<Dialog>,
+    ) -> Result<Option<SavedSession>> {
+        if action == "sessions:manage" {
+            let root = self.root.clone().context("Open /sessions first.")?;
+            self.managing = true;
+            *dialog = Some(self.begin(root, "Choose a conversation to rename or remove."));
+        } else if let Some(id) = action.strip_prefix("sessions:manage:") {
+            let id = uuid::Uuid::parse_str(id)
+                .context("Choose this conversation from the list again.")?;
+            self.owned_view = None;
+            let title = self
+                .labels
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "Conversation actions".into());
+            let mut choices = vec![
+                Choice::new(
+                    "Return to conversations",
+                    "Keep this conversation unchanged",
+                    "sessions:retry",
+                ),
+                Choice::new(
+                    "Rename conversation",
+                    "Give this work a name you can find later",
+                    format!("sessions:rename:{id}"),
+                ),
+            ];
+            if self.archived {
+                choices.push(Choice::new(
+                    "Restore and open",
+                    "Return it to the active list",
+                    format!("sessions:restore:{id}"),
+                ));
+            } else {
+                choices.push(Choice::new(
+                    "Open conversation",
+                    "Your unsent draft is kept",
+                    format!("sessions:open:{id}"),
+                ));
+                choices.push(Choice::new(
+                    "Archive conversation",
+                    "Hide it; restore from Archived conversations",
+                    format!("sessions:delete:{id}"),
+                ));
+            }
+            choices.push(Choice::new(
+                "Remove from this project",
+                "Move messages and recovery data to a private project quarantine",
+                format!("sessions:quarantine:{id}"),
+            ));
+            *dialog = Some(Dialog::choices(
+                &title,
+                "Choose what to do. Removal asks you to confirm; nothing is erased.",
+                choices,
+            ));
+        } else if let Some(id) = action.strip_prefix("sessions:rename-save:") {
+            let id = uuid::Uuid::parse_str(id)
+                .context("Choose this conversation from the list again.")?;
+            let label = values
+                .first()
+                .context("Enter a conversation name.")?
+                .trim()
+                .to_string();
+            if label.is_empty()
+                || label.chars().count() > 120
+                || label.chars().any(char::is_control)
+            {
+                if let Some(dialog) = dialog.as_mut() {
+                    dialog.note = "The name was not saved. Enter 1–120 characters without line breaks, then press Enter. Escape keeps the old name.".into();
+                }
+                return Ok(None);
+            }
+            let root = self.root.clone().context("Open /sessions first.")?;
+            let archived = self.archived;
+            self.cancel();
+            self.root = Some(root.clone());
+            self.resume_job = Some(tokio::spawn(async move {
+                FileSessionStore::new(root).rename(id, &label, archived).await
+                    .context("The conversation name could not be saved. Reopen conversations and try again; messages are unchanged.")?;
+                Ok(OperationResult::Renamed)
+            }));
+            *dialog = Some(self.own(Dialog::busy(
+                "Renaming conversation",
+                "Saving the new name; messages and the original objective are kept.",
+            )));
+        } else if let Some(id) = action.strip_prefix("sessions:rename:") {
+            let id = uuid::Uuid::parse_str(id)
+                .context("Choose this conversation from the list again.")?;
+            self.owned_view = None;
+            *dialog = Some(Dialog::form(
+                "Rename conversation",
+                "Choose a name of 1–120 characters. Enter saves it; Escape keeps the old name.",
+                vec![Field::new(
+                    "Conversation name",
+                    self.labels.get(&id).map(String::as_str).unwrap_or_default(),
+                    false,
+                )],
+                &format!("sessions:rename-save:{id}"),
+            ));
+        } else if let Some(id) = action.strip_prefix("sessions:quarantine-confirm:") {
+            let id = uuid::Uuid::parse_str(id)
+                .context("Choose this conversation from the list again.")?;
+            let root = self.root.clone().context("Open /sessions first.")?;
+            self.cancel();
+            self.root = Some(root.clone());
+            self.resume_job = Some(tokio::spawn(async move {
+                FileSessionStore::new(root).quarantine(id).await
+                    .context("Could not finish removing this conversation. Its records remain preserved; reopen conversations or inspect the recovery location in the error.")
+                    .map(|path| OperationResult::Quarantined(id, path))
+            }));
+            *dialog = Some(self.own(Dialog::busy("Removing conversation from lists", "Moving its messages, checkpoints and recovery records to project quarantine. No working files are changed.")));
+        } else if let Some(id) = action.strip_prefix("sessions:quarantine:") {
+            let id = uuid::Uuid::parse_str(id)
+                .context("Choose this conversation from the list again.")?;
+            self.owned_view = None;
+            *dialog = Some(Dialog::choices("Remove conversation from this project?", "This removes it from active and archived lists. All messages, checkpoints and recovery records move to a private, dated .quarantine folder in this project. Nothing is erased; working files are untouched. You will see the recovery path.", vec![
+                Choice::new("Keep conversation", "Return without changing anything", "sessions:retry"),
+                Choice::new("Move to project quarantine", "Preserve all records outside the app lists", format!("sessions:quarantine-confirm:{id}")),
+            ]));
+        } else if action == "sessions:archives" || action == "sessions:active" {
             let root = self.root.clone().context("Open /sessions first.")?;
             self.archived = action == "sessions:archives";
             *dialog = Some(self.begin(root, "Loading conversations."));
@@ -366,7 +517,29 @@ impl Sessions {
                     *dialog = None;
                     return Some(resumed);
                 }
+                Ok(OperationResult::Renamed) => {
+                    self.feedback =
+                        Some("Conversation renamed. Its messages are unchanged.".into());
+                    let root = self.root.clone()?;
+                    *dialog = Some(self.begin(
+                        root,
+                        "Conversation renamed. Search the new name to find it.",
+                    ));
+                    return None;
+                }
+                Ok(OperationResult::Quarantined(id, path)) => {
+                    self.removed_session = Some(id);
+                    self.owned_view = None;
+                    *dialog = Some(Dialog::text("Conversation removed from app lists", "All records are preserved. Return to conversations, or use the recovery instructions below.",
+                        format!("Recovery folder:\n{}\n\nThe manifest.json file lists every preserved path and how to restore it while CHIMERA is closed. No messages, checkpoints or working files were erased.", path.display()),
+                        vec![Choice::new("Return to conversations", "Continue with your remaining work", "sessions:retry")]));
+                    return None;
+                }
                 Ok(OperationResult::Archived) => {
+                    self.feedback = Some(
+                        "Conversation archived. You can restore it from Archived conversations."
+                            .into(),
+                    );
                     let root = self.root.clone()?;
                     *dialog = Some(self.begin(
                         root,
@@ -389,7 +562,9 @@ impl Sessions {
                 }
             }
         }
-        let title = if self.archived {
+        let title = if self.managing {
+            "Manage conversations"
+        } else if self.archived {
             "Archived conversations"
         } else {
             "Switch conversation"
@@ -427,18 +602,51 @@ impl Sessions {
             .and_then(|result| result);
         match result {
             Ok(conversations) => {
+                self.labels = conversations
+                    .iter()
+                    .map(|c| (c.id, c.label.clone()))
+                    .collect();
                 let note = if conversations.is_empty() {
                     if self.archived {
                         "No archived conversations. Escape returns to chat."
                     } else {
                         "No active conversations. Send a request, or open Archived conversations to restore one."
                     }
+                } else if self.managing {
+                    "Choose a conversation, then rename it or remove it from this project. Escape returns to chat."
                 } else if self.archived {
                     "Search all saved conversation text. Enter restores and opens it without replacing another conversation."
                 } else {
                     "Recently used first. Search all conversation text. Enter opens it; your draft is kept. Delete archives the selected conversation."
                 };
-                let mut rows = Self::rows(&conversations);
+                let mut rows = if self.managing {
+                    conversations
+                        .iter()
+                        .map(|c| {
+                            // Carry the matched query, as `Conversation::choice`
+                            // does for the session list: a conversation found
+                            // only through a later message has a query that
+                            // appears in neither its label nor its preview, so
+                            // without this `Dialog::matching` would filter the
+                            // row out and the reader could not select it.
+                            Choice::new(
+                                c.label.clone(),
+                                c.preview.clone(),
+                                format!("sessions:manage:{}", c.id),
+                            )
+                            .with_search_text(c.search_text.clone())
+                        })
+                        .collect()
+                } else {
+                    Self::rows(&conversations)
+                };
+                if !self.managing {
+                    rows.push(Choice::new(
+                        "Manage conversations",
+                        "Rename or remove a conversation; removal preserves a recovery copy",
+                        "sessions:manage",
+                    ));
+                }
                 if self.archived {
                     rows.push(Choice::new(
                         "Active conversations",
@@ -452,15 +660,12 @@ impl Sessions {
                         "sessions:archives",
                     ));
                 }
-                let mut next = Dialog::choices(
-                    if self.archived {
-                        "Archived conversations"
-                    } else {
-                        "Switch conversation"
-                    },
-                    note,
-                    rows,
-                );
+                let note = self
+                    .feedback
+                    .take()
+                    .map(|feedback| format!("{feedback} {note}"))
+                    .unwrap_or_else(|| note.to_string());
+                let mut next = Dialog::choices(title, &note, rows);
                 next.paste(&self.query);
                 *dialog = Some(self.own(next));
             }
@@ -572,6 +777,225 @@ mod tests {
         panic!(
             "the conversation never resumed: {:?}",
             dialog.as_ref().map(|d| &d.note)
+        );
+    }
+
+    fn ux_fixture() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.quarantine/2026-11-14-human-workflows/fixtures")
+            .join(format!("sessions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("external project fixture must be writable");
+        // Storage reports canonical paths; compare like with like.
+        root.canonicalize().expect("external project fixture must resolve")
+    }
+
+    async fn choose_action(sessions: &mut Sessions, dialog: &mut Option<Dialog>, wanted: &str) {
+        let current = dialog.as_mut().expect("the chooser must be visible");
+        if let Body::Choices {
+            rows,
+            selected,
+            search,
+        } = &mut current.body
+        {
+            search.clear();
+            *selected = rows
+                .iter()
+                .position(|row| row.action == wanted)
+                .expect("the requested action must be discoverable in the chooser");
+        } else {
+            panic!("expected a visible choice list");
+        }
+        let (action, values) = match current.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        {
+            Outcome::Action(action, values) => (action, values),
+            _ => panic!("Enter must activate the selected choice"),
+        };
+        sessions
+            .action_values(&action, &values, dialog)
+            .await
+            .unwrap();
+    }
+
+    /// WHAT: rename a saved conversation through Manage conversations and the name form.
+    /// WHY: users need meaningful names without changing messages or conversation identity.
+    /// PASS/FAIL: reopening the chooser shows the exact new name, and original messages remain.
+    #[tokio::test]
+    async fn ux_r28_rename_is_discoverable_and_preserves_conversation() {
+        let root = ux_fixture();
+        let id = seed(&root, "Interactive conversation", chrono::Utc::now()).await;
+        let store = FileSessionStore::new(root.clone());
+        store.append_event(id, SessionEvent::Custom { key: "messages".into(),
+            payload: serde_json::json!([{"role":"user","content":"Keep the engineering decision"}]) }).await.unwrap();
+        let before = store.load(id).await.unwrap();
+        let mut sessions = Sessions::default();
+        let mut dialog = Some(sessions.open(root));
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, "sessions:manage").await;
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, &format!("sessions:manage:{id}")).await;
+        choose_action(&mut sessions, &mut dialog, &format!("sessions:rename:{id}")).await;
+        let form = dialog.as_mut().unwrap();
+        if let Body::Form { fields, .. } = &mut form.body {
+            fields[0].input.buffer = "Compiler recovery — café".into();
+            fields[0].input.cursor = fields[0].input.buffer.len();
+        } else {
+            panic!("Rename must open an editable name form");
+        }
+        let (action, values) = match form.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            Outcome::Action(action, values) => (action, values),
+            _ => panic!("Enter must save the displayed name"),
+        };
+        sessions
+            .action_values(&action, &values, &mut dialog)
+            .await
+            .unwrap();
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        let state = store.load(id).await.unwrap();
+        assert!(
+            dialog
+                .as_ref()
+                .unwrap()
+                .note
+                .starts_with("Conversation renamed"),
+            "FAIL: the list did not confirm the name was saved"
+        );
+        assert!(
+            matches!(&dialog.as_ref().unwrap().body, Body::Choices { rows, .. }
+            if rows.iter().any(|row| row.label == "Compiler recovery — café")),
+            "FAIL: saved name did not appear when the conversation list reopened"
+        );
+        assert_eq!(state.id, id);
+        assert_eq!(state.meta.objective, before.meta.objective);
+        assert_eq!(
+            serde_json::to_value(&state.events[..before.events.len()]).unwrap(),
+            serde_json::to_value(&before.events).unwrap(),
+            "FAIL: renaming changed existing conversation history"
+        );
+    }
+
+    /// WHAT: explicitly remove archived work through Manage conversations, keeping all recovery data.
+    /// WHY: users need to remove private work from app lists without losing data or affecting other work.
+    /// PASS/FAIL: Keep is the default; explicit removal hides the work and preserves exact session,
+    /// checkpoint and restore bytes in the displayed recovery folder, while unrelated work is unchanged.
+    #[tokio::test]
+    async fn ux_r21_confirmed_removal_preserves_complete_recovery() {
+        let root = ux_fixture();
+        let id = seed(&root, "Remove this work", chrono::Utc::now()).await;
+        let other = seed(&root, "Keep unrelated work", chrono::Utc::now()).await;
+        let store = FileSessionStore::new(root.clone());
+        let cp = store.snapshot(id).await.unwrap();
+        store.restore_checkpoint(id, cp, &[]).await.unwrap();
+        store.archive(id).await.unwrap();
+        let base = root.join(".chimera/sessions");
+        let mut preserved = Vec::new();
+        fn collect(
+            path: &std::path::Path,
+            base: &std::path::Path,
+            files: &mut Vec<(PathBuf, Vec<u8>)>,
+        ) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, base, files);
+                } else {
+                    files.push((
+                        path.strip_prefix(base).unwrap().to_path_buf(),
+                        std::fs::read(path).unwrap(),
+                    ));
+                }
+            }
+        }
+        // Archive deliberately leaves previous active-record recovery copies behind too.
+        for entry in std::fs::read_dir(&base).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == format!("{id}.json.previous"))
+            {
+                preserved.push((
+                    path.strip_prefix(&base).unwrap().to_path_buf(),
+                    std::fs::read(path).unwrap(),
+                ));
+            }
+        }
+        collect(&base.join("archived"), &base, &mut preserved);
+        collect(&base.join("checkpoints"), &base, &mut preserved);
+        collect(&base.join("restores"), &base, &mut preserved);
+        let other_path = base.join(format!("{other}.json"));
+        let unrelated = std::fs::read(&other_path).unwrap();
+        let mut sessions = Sessions::default();
+        let mut dialog = Some(sessions.open(root.clone()));
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, "sessions:archives").await;
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, "sessions:manage").await;
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, &format!("sessions:manage:{id}")).await;
+        choose_action(
+            &mut sessions,
+            &mut dialog,
+            &format!("sessions:quarantine:{id}"),
+        )
+        .await;
+        assert!(dialog.as_ref().unwrap().note.contains("Nothing is erased"));
+        let keep = dialog
+            .as_mut()
+            .unwrap()
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(keep, Outcome::Action(ref action, _) if action == "sessions:retry"),
+            "FAIL: removal was selected by default"
+        );
+        assert!(
+            store.load_archived(id).await.is_ok(),
+            "FAIL: merely opening confirmation changed the conversation"
+        );
+        choose_action(
+            &mut sessions,
+            &mut dialog,
+            &format!("sessions:quarantine-confirm:{id}"),
+        )
+        .await;
+        for _ in 0..500 {
+            sessions.poll(&mut dialog).await;
+            if sessions.resume_job.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            dialog.as_ref().unwrap().title,
+            "Conversation removed from app lists"
+        );
+        let recovery = std::fs::read_dir(root.join(".quarantine"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.join("manifest.json").is_file())
+            .expect("a recoverable manifest must exist");
+        assert!(
+            matches!(&dialog.as_ref().unwrap().body, Body::Text { text, .. } if text.contains(&recovery.display().to_string())),
+            "FAIL: the success screen hid the recovery path"
+        );
+        for (relative, bytes) in preserved {
+            assert_eq!(
+                std::fs::read(recovery.join(&relative)).unwrap(),
+                bytes,
+                "FAIL: changed preserved bytes at {}",
+                relative.display()
+            );
+            assert!(
+                !base.join(relative).exists(),
+                "FAIL: removed private work remained in app storage"
+            );
+        }
+        assert!(!store.list().await.unwrap().contains(&id));
+        assert!(!store.archived_session_ids().await.unwrap().contains(&id));
+        assert_eq!(
+            std::fs::read(other_path).unwrap(),
+            unrelated,
+            "FAIL: unrelated conversation changed"
         );
     }
 
@@ -768,6 +1192,60 @@ mod tests {
         let dialog = dialog.unwrap();
         assert!(dialog.note.contains("No active conversations"));
         assert!(rows(&dialog).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// WHAT: in Manage conversations, a search that matches only a later
+    /// message still shows the conversation it found.
+    /// WHY: `list_matching` kept the conversation because of the match, but
+    /// the manage rows dropped `search_text`, so `Dialog::matching` filtered
+    /// the query out of the label/preview and the row vanished before the
+    /// reader could rename or remove it.
+    /// PASS: after typing the body-only query, Enter targets `sessions:manage:<id>`.
+    #[tokio::test]
+    async fn manage_keeps_conversations_found_only_in_later_messages() {
+        let root = temp_root();
+        let id = seed(&root, "Routine title", chrono::Utc::now()).await;
+        let store = FileSessionStore::new(root.clone());
+        store
+            .append_event(
+                id,
+                SessionEvent::Custom {
+                    key: "messages".into(),
+                    payload: serde_json::json!([
+                        {"role": "user", "content": "first turn"},
+                        {"role": "assistant", "content": "the zephyr workaround worked"}
+                    ]),
+                },
+            )
+            .await
+            .unwrap();
+        let mut sessions = Sessions::default();
+        let mut dialog = Some(sessions.open(root.clone()));
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        choose_action(&mut sessions, &mut dialog, "sessions:manage").await;
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        // Drive the real search path: a query typed into the chooser.
+        let current = dialog.as_mut().unwrap();
+        if let Body::Choices { search, .. } = &mut current.body {
+            search.push_str("zephyr workaround");
+        } else {
+            panic!("expected the manage chooser");
+        }
+        wait_for_choices(&mut sessions, &mut dialog).await;
+        let current = dialog.as_mut().unwrap();
+        if let Body::Choices { rows, .. } = &current.body {
+            assert!(
+                rows.iter().any(|row| row.action == format!("sessions:manage:{id}")),
+                "FAIL: the manage list dropped the conversation the search found"
+            );
+        } else {
+            panic!("expected the manage chooser after searching");
+        }
+        assert!(matches!(
+            current.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Outcome::Action(ref action, _) if *action == format!("sessions:manage:{id}")
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
     /// WHAT: an older conversation used most recently is first in the chooser.

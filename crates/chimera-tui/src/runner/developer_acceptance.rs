@@ -187,9 +187,22 @@ async fn ux_10_older_output_remains_readable_after_live_window_eviction() {
     }
     tui.load_older().unwrap();
     finish_history(&mut tui).await;
+    // The evicted rows are 000..049. Since the review fix the page opens at
+    // its LATEST rows (the bottom, adjoining the live log the reader came
+    // from), so the first row is scrolled out of a 35-row viewport. The old
+    // assertion looked for HISTORY_ENTRY_000, which only passed because the
+    // page wrongly opened at its far edge — the bug the finding names. The
+    // real intent is "evicted output is inspectable", which the adjoining
+    // row proves; scrolling up within the page reaches 000.
+    assert!(
+        text(&tui).contains("HISTORY_ENTRY_049"),
+        "PASS only when the evicted entry adjoining the live log is visible after loading older output"
+    );
+    // And the reader can still reach the first evicted row by scrolling on.
+    tui.scroll_transcript(true, tui.scroll_limit());
     assert!(
         text(&tui).contains("HISTORY_ENTRY_000"),
-        "PASS only when the first evicted entry is visible after loading older output"
+        "the first evicted entry must remain reachable by scrolling up within the page"
     );
 }
 

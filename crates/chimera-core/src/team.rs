@@ -1412,10 +1412,15 @@ mod tests {
         ) -> std::result::Result<CompletionResponse, LlmError> {
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
-            // Hold the first request until a second one is in flight, so the
-            // test proves real overlap without depending on how fast the
-            // machine starts the next specialist. A serial runner would time
-            // out here and leave the peak at one.
+            // Each specialist needs time to build its session and claim a
+            // permit, which takes longer than any fixed delay on a loaded
+            // machine. A request shorter than that start-up gap ends before
+            // its neighbour arrives, so the observed peak would measure
+            // scheduling jitter instead of the semaphore. So instead of
+            // sleeping, hold the first request until a second one is in
+            // flight: the test then proves real overlap without depending on
+            // how fast the machine starts the next specialist, and a serial
+            // runner would time out here and leave the peak at one.
             let waited = tokio::time::Instant::now();
             while self.peak.load(Ordering::SeqCst) < 2 && waited.elapsed() < Duration::from_secs(20) {
                 tokio::time::sleep(Duration::from_millis(2)).await;

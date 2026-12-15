@@ -152,8 +152,11 @@ pub enum AgentUpdate {
 // ---------------------------------------------------------------------------
 
 enum HistoryRead {
-    Search { query: String, text: String },
-    Page(crate::history::Page),
+    Search {
+        query: String,
+        hits: Vec<(usize, Message)>,
+    },
+    Page(crate::history::Page, bool),
 }
 struct HistoryJob(tokio::task::JoinHandle<Result<HistoryRead>>, uuid::Uuid);
 impl Drop for HistoryJob {
@@ -178,9 +181,14 @@ pub struct Tui {
     queued_in_flight: bool,
     interrupt_pending: bool,
     dismiss_helpers_pending: bool,
+    search_hits: Vec<(usize, Message)>,
+    search_query: String,
+    running_turn: Option<(String, bool)>,
+    failed_turn: Option<(String, bool)>,
     history_view: Option<MessageLog>,
     history_page: usize,
     history_cursor: Option<usize>,
+    history_end: Option<usize>,
     history_job: Option<HistoryJob>,
     history_gate: Arc<tokio::sync::Semaphore>,
     tool_views: Vec<Message>,
@@ -236,9 +244,14 @@ impl Tui {
             queued_in_flight: false,
             interrupt_pending: false,
             dismiss_helpers_pending: false,
+            search_hits: Vec::new(),
+            search_query: String::new(),
+            running_turn: None,
+            failed_turn: None,
             history_view: None,
             history_page: 0,
             history_cursor: None,
+            history_end: None,
             history_job: None,
             history_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             tool_views: Vec::new(),
@@ -258,6 +271,8 @@ impl Tui {
             crate::help::render_scrolled(f, &self.styles, self.help_scroll);
             return;
         }
+        self.input
+            .remember_render_width(chat::input_area_for_input(f.area(), &self.input));
         let mut visible_input = self.input.clone();
         visible_input.focused = self.dialog.is_none();
         chat::render(
@@ -295,6 +310,10 @@ impl Tui {
                 }
                 KeyCode::Char('q') => {
                     self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('r') if self.dialog.is_none() && !self.show_help => {
+                    self.history_picker("");
                     return;
                 }
                 KeyCode::Char('f') if self.dialog.is_none() && !self.show_help => {
@@ -470,15 +489,23 @@ impl Tui {
             KeyCode::Right => {
                 if key.modifiers.contains(KeyModifiers::ALT) {
                     self.input.cursor_word_right();
-                } else {
+                } else if !self.input.accept_right_suggestion() {
                     self.input.cursor_right();
                 }
             }
             KeyCode::Home => {
-                self.input.cursor_home();
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.input.cursor_buffer_home();
+                } else {
+                    self.input.cursor_home();
+                }
             }
             KeyCode::End => {
-                self.input.cursor_end();
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.input.cursor_buffer_end();
+                } else {
+                    self.input.cursor_end();
+                }
             }
             KeyCode::Char(' ') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 // Clear screen
@@ -497,9 +524,9 @@ impl Tui {
     }
 
     fn scroll_limit(&self) -> usize {
-        let area = chat::message_area(
+        let area = chat::message_area_for_input(
             ratatui::layout::Rect::new(0, 0, self.width as u16, self.height as u16),
-            !self.input.suggestions.is_empty(),
+            &self.input,
         );
         self.history_view
             .as_ref()
@@ -631,6 +658,7 @@ impl Tui {
         self.history_view = None;
         self.history_page = 0;
         self.history_cursor = None;
+        self.history_end = None;
         self.notice("Screen cleared; conversation context is retained. /new starts fresh; /load-older inspects earlier output.");
     }
     fn notice(&mut self, text: &str) {
@@ -652,6 +680,7 @@ impl Tui {
         self.history_view = None;
         self.history_page = 0;
         self.history_cursor = None;
+        self.history_end = None;
     }
     fn restore_messages(&mut self, messages: &[chimera_llm::Message]) {
         for message in messages {
@@ -681,6 +710,8 @@ impl Tui {
     fn allow_session_action(&mut self, action: &str) -> bool {
         let switches = action.starts_with("sessions:open:")
             || action.starts_with("sessions:restore:")
+            || action.starts_with("sessions:quarantine:")
+            || action.starts_with("sessions:quarantine-confirm:")
             || action == "sessions:create";
         if switches && (self.has_queued_work() || self.status.running) {
             self.dialog = None;
@@ -691,6 +722,8 @@ impl Tui {
     }
     fn show_session(&mut self, root: &std::path::Path, resumed: &SavedSession) {
         self.reset_log(root);
+        self.failed_turn = None;
+        self.running_turn = None;
         self.restore_messages(&resumed.messages);
         self.objective.clear();
         self.status.prompt_tokens = 0;
@@ -782,6 +815,200 @@ impl Tui {
         self.status.queued = self.queued.len();
         Some((text, plan))
     }
+    fn retry_request(&mut self) -> Option<(String, bool)> {
+        if self.status.running {
+            self.notice("A request is still running. Wait or use /cancel before retrying.");
+            return None;
+        }
+        if let Some(request) = self.failed_turn.clone() {
+            self.notice(
+                "Retrying the failed request with your current model. Saved progress is retained.",
+            );
+            Some(request)
+        } else {
+            self.notice(
+                "No failed request is waiting to retry. Use Ctrl+R to restore an earlier input.",
+            );
+            None
+        }
+    }
+    fn latest(&mut self) {
+        self.cancel_history();
+        self.dialog = None;
+        self.history_view = None;
+        self.history_page = 0;
+        self.history_cursor = None;
+        self.history_end = None;
+        self.log.scroll_to_bottom();
+    }
+    fn history_picker(&mut self, query: &str) {
+        self.dialog = Some(crate::dialog::Dialog::choices(
+            "Find a previous input",
+            "Type to filter. Enter restores a request to your draft; nothing is sent. Esc keeps your draft.",
+            self.input.search_history(query).into_iter().map(|text| {
+                crate::dialog::Choice::new(text.lines().next().unwrap_or_default(), "Restore to composer", format!("history:restore:{text}")).with_search_text(text)
+            }).collect(),
+        ));
+    }
+    fn queue_item(&mut self, index: usize) {
+        let Some((text, _)) = self.queued.get(index) else {
+            self.queue_command("");
+            return;
+        };
+        let mut rows = vec![
+            crate::dialog::Choice::new(
+                "Edit in composer",
+                text.lines().next().unwrap_or_default(),
+                format!("queue:edit:{index}"),
+            ),
+            crate::dialog::Choice::new(
+                "Remove from queue",
+                "Keep a recovery copy in input history; no request is sent",
+                format!("queue:remove:{index}"),
+            ),
+        ];
+        if index > 0 {
+            rows.push(crate::dialog::Choice::new(
+                "Move earlier",
+                "Move up one place",
+                format!("queue:up:{index}"),
+            ));
+        }
+        if index + 1 < self.queued.len() {
+            rows.push(crate::dialog::Choice::new(
+                "Move later",
+                "Move down one place",
+                format!("queue:down:{index}"),
+            ));
+        }
+        rows.push(crate::dialog::Choice::new(
+            "Back to queue",
+            "Keep requests unchanged",
+            "queue:back",
+        ));
+        self.dialog = Some(crate::dialog::Dialog::choices(
+            "Manage queued request",
+            "Choose what happens to this waiting request.",
+            rows,
+        ));
+    }
+    fn search_results(&mut self) {
+        let rows = self
+            .search_hits
+            .iter()
+            .enumerate()
+            .map(|(i, (_, message))| {
+                let text = message.plain_text();
+                let needle = self.search_query.to_lowercase();
+                let line = text
+                    .lines()
+                    .find(|line| line.to_lowercase().contains(&needle))
+                    .unwrap_or(&text);
+                crate::dialog::Choice::new(
+                    format!("Match {} · {}", i + 1, line),
+                    "Enter to inspect highlighted text and navigate matches",
+                    format!("transcript:hit:{i}"),
+                )
+            })
+            .collect();
+        self.dialog = Some(crate::dialog::Dialog::choices(
+            "Conversation search results",
+            &format!(
+                "{} matches for '{}' (up to 50 archived plus live output). Enter opens a match; Esc returns to chat.",
+                self.search_hits.len(),
+                self.search_query
+            ),
+            rows,
+        ));
+    }
+    fn search_hit(&mut self, index: usize) {
+        let Some((_, message)) = self.search_hits.get(index) else {
+            return;
+        };
+        let mut actions = vec![crate::dialog::Choice::new(
+            "Jump to conversation",
+            "Show this match in context",
+            format!("transcript:jump:{index}"),
+        )];
+        if index > 0 {
+            actions.push(crate::dialog::Choice::new(
+                "Previous match",
+                "Inspect the preceding hit",
+                format!("transcript:hit:{}", index - 1),
+            ));
+        }
+        if index + 1 < self.search_hits.len() {
+            actions.push(crate::dialog::Choice::new(
+                "Next match",
+                "Inspect the following hit",
+                format!("transcript:hit:{}", index + 1),
+            ));
+        }
+        actions.push(crate::dialog::Choice::new(
+            "All matches",
+            "Return to result list",
+            "transcript:results",
+        ));
+        self.dialog = Some(crate::dialog::Dialog::highlighted_text(
+            "Search match",
+            &format!(
+                "Match {} of {}. Left/Right choose an action; Enter activates it.",
+                index + 1,
+                self.search_hits.len()
+            ),
+            message.plain_text(),
+            &self.search_query,
+            actions,
+        ));
+    }
+    fn scroll_transcript(&mut self, up: bool, steps: usize) {
+        let limit = self.scroll_limit();
+        let at_oldest = self.view_log_mut().scroll_offset >= limit;
+        if up
+            && at_oldest
+            && self.history_job.is_none()
+            && self
+                .log
+                .archive
+                .as_ref()
+                .is_some_and(|a| self.history_cursor.unwrap_or(a.count) > 0)
+        {
+            if let Err(error) = self.load_older() {
+                self.notice(&format!("Earlier output could not be loaded: {error}. Use /sessions to reopen saved work."));
+            }
+            return;
+        }
+        for _ in 0..steps {
+            let log = self.view_log_mut();
+            if up {
+                log.scroll_up(limit);
+            } else {
+                log.scroll_offset = log.scroll_offset.min(limit);
+                log.scroll_down();
+            }
+        }
+        if !up
+            && self.history_view.as_ref().is_some_and(|v| v.at_bottom())
+            && self.history_job.is_none()
+        {
+            if let Some(archive) = self.log.archive.clone() {
+                let end = self.history_end.unwrap_or(archive.count);
+                if end < archive.count {
+                    let next = (end + 100).min(archive.count);
+                    self.start_history_read(
+                        "Loading the next transcript page. Your draft and live work are unchanged.",
+                        move || {
+                            archive
+                                .page_before(next, next - end)
+                                .map(|page| HistoryRead::Page(page, true))
+                        },
+                    );
+                    return;
+                }
+            }
+            self.latest();
+        }
+    }
     fn queue_command(&mut self, argument: &str) {
         if argument.trim() == "resume" {
             self.queue_paused = false;
@@ -797,10 +1024,10 @@ impl Tui {
             crate::dialog::Choice::new(
                 format!("{} · {}", i + 1, if *plan { "PLAN" } else { "RUN" }),
                 text.lines().next().unwrap_or_default(),
-                format!("queue:edit:{i}"),
+                format!("queue:item:{i}"),
             )
         }));
-        self.dialog = Some(crate::dialog::Dialog::choices("Queued requests", "Enter on a request moves it back to the composer without submitting it. Cancellation pauses the queue; nothing is discarded.", rows));
+        self.dialog = Some(crate::dialog::Dialog::choices("Queued requests", "Enter on a request to edit, remove or reorder it. Resume continues in order. Esc keeps the queue.", rows));
     }
     fn search_form(&mut self) {
         self.dialog = Some(crate::dialog::Dialog::form(
@@ -866,31 +1093,39 @@ impl Tui {
             .context("history reader stopped")
             .and_then(|result| result);
         match result {
-            Ok(HistoryRead::Search { query, text }) => {
-                self.dialog = Some(crate::dialog::Dialog::text("Conversation search", &format!("Search: {query}. Matches at search start. Scroll to inspect; Esc returns to your draft."), text, vec![]));
+            Ok(HistoryRead::Search { query, hits }) => {
+                self.search_query = query;
+                self.search_hits = hits;
+                self.search_results();
             }
-            Ok(HistoryRead::Page(page)) => {
+            Ok(HistoryRead::Page(page, newer)) => {
                 self.dialog = None;
                 self.history_cursor = Some(page.before);
+                self.history_end = Some(page.before + page.messages.len());
                 if page.messages.is_empty() {
                     self.notice("No older screen output remains. /latest returns to live output.");
                     return;
                 }
                 self.history_page += 1;
                 let mut view = MessageLog::new(101);
-                view.push(Message::System { text: format!("Earlier transcript · page {} · /load-older continues · /latest returns to live work", self.history_page), kind: SystemKind::Info });
+                view.push(Message::System { text: format!("Earlier transcript · page {} · Scroll for adjacent pages · /latest returns to live work", self.history_page), kind: SystemKind::Info });
                 for message in page.messages {
                     view.push(message);
                 }
-                let height = chat::message_area(
+                let height = chat::message_area_for_input(
                     ratatui::layout::Rect::new(0, 0, self.width as u16, self.height as u16),
-                    false,
+                    &self.input,
                 )
                 .height as usize;
-                view.scroll_offset = view
-                    .to_lines(&self.styles, self.width)
-                    .len()
-                    .saturating_sub(height);
+                // An older page opens at its earliest row so the reader continues
+                // backwards; a newer page opens at its latest so following resumes.
+                view.scroll_offset = if newer {
+                    0
+                } else {
+                    view.to_lines(&self.styles, self.width)
+                        .len()
+                        .saturating_sub(height)
+                };
                 view.follow = false;
                 self.history_view = Some(view);
             }
@@ -915,25 +1150,21 @@ impl Tui {
         self.start_history_read(
             "Searching saved screen output. Esc cancels; chat can continue in the background.",
             move || {
-                let mut matches = match archive {
-                    Some(archive) => archive.search(&query, 50)?,
+                let archived_count = archive.as_ref().map_or(0, |a| a.count);
+                let mut hits = match archive {
+                    Some(archive) => archive.search_locations(&query, 50)?,
                     None => Vec::new(),
                 };
                 let needle = query.to_lowercase();
-                matches.extend(
+                hits.extend(
                     live.into_iter()
-                        .filter(|message| message.plain_text().to_lowercase().contains(&needle)),
+                        .enumerate()
+                        .filter(|(_, message)| {
+                            message.plain_text().to_lowercase().contains(&needle)
+                        })
+                        .map(|(i, m)| (archived_count + i, m)),
                 );
-                let text = if matches.is_empty() {
-                    "No matches. Your conversation and draft are unchanged.".into()
-                } else {
-                    matches
-                        .iter()
-                        .map(Message::plain_text)
-                        .collect::<Vec<_>>()
-                        .join("\n\n────────\n\n")
-                };
-                Ok(HistoryRead::Search { query, text })
+                Ok(HistoryRead::Search { query, hits })
             },
         );
         Ok(())
@@ -948,7 +1179,7 @@ impl Tui {
         };
         let before = self.history_cursor.unwrap_or(archive.count);
         self.start_history_read("Loading earlier screen output. Esc cancels; new output will not shift this page's boundaries.", move || {
-            archive.page_before(before, 100).map(HistoryRead::Page)
+            archive.page_before(before, 100).map(|page| HistoryRead::Page(page, false))
         });
         Ok(())
     }
@@ -985,6 +1216,77 @@ impl Tui {
     fn transcript_action(&mut self, action: &str, values: &[String]) -> Result<()> {
         if action == "transcript:search" {
             self.search(values.first().map(String::as_str).unwrap_or_default())?;
+        } else if action == "transcript:results" {
+            self.search_results();
+        } else if let Some(index) = action
+            .strip_prefix("transcript:hit:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            self.search_hit(index);
+        } else if let Some(index) = action
+            .strip_prefix("transcript:jump:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if let Some((position, matched)) = self.search_hits.get(index).cloned() {
+                let archived_count = self.log.archive.as_ref().map_or(0, |a| a.count);
+                let mut view = MessageLog::new(30);
+                if position < archived_count {
+                    if let Some(archive) = self.log.archive.clone() {
+                        let end = position + 1;
+                        self.start_history_read(
+                            "Opening the matching transcript location. Esc keeps your draft.",
+                            move || {
+                                archive
+                                    .page_before(end, 20)
+                                    .map(|page| HistoryRead::Page(page, false))
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else {
+                    for message in &self.log.messages {
+                        view.push(message.clone());
+                    }
+                }
+                view.push(Message::System { text: format!("Located match: {}. Scroll up for surrounding output; /latest returns to newest work.", self.search_query), kind: SystemKind::Info });
+                view.push(matched);
+                view.scroll_to_bottom();
+                self.history_view = Some(view);
+                self.dialog = None;
+            }
+        } else if action == "queue:back" {
+            self.queue_command("");
+        } else if let Some(index) = action
+            .strip_prefix("queue:item:")
+            .and_then(|v| v.parse().ok())
+        {
+            self.queue_item(index);
+        } else if let Some(index) = action
+            .strip_prefix("queue:remove:")
+            .and_then(|v| v.parse().ok())
+        {
+            if let Some((text, _)) = self.queued.remove(index) {
+                self.input.record(&text);
+                self.status.queued = self.queued.len();
+                self.notice("Request removed from the queue. Ctrl+R can recover its text; nothing was sent.");
+            }
+            self.queue_command("");
+        } else if let Some(index) = action
+            .strip_prefix("queue:up:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if index > 0 && index < self.queued.len() {
+                self.queued.swap(index, index - 1);
+            }
+            self.queue_command("");
+        } else if let Some(index) = action
+            .strip_prefix("queue:down:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            if index + 1 < self.queued.len() {
+                self.queued.swap(index, index + 1);
+            }
+            self.queue_command("");
         } else if action == "queue:resume" {
             self.queue_paused = false;
             self.dialog = None;
@@ -1143,6 +1445,7 @@ impl ScreenSettings {
         // Parsing errors may contain private file values. Keep details out of chat.
         let mut config =
             result.map_err(|_| anyhow::anyhow!("Model settings could not be read."))?;
+        config.apply_process_environment().map_err(|_| anyhow::anyhow!("Process model settings could not be applied. Review CHIMERA settings and use /reload."))?;
         if let Some((model, provider)) = &self.overrides {
             config.provider.model = model.clone();
             config.provider.name = provider.clone();
@@ -1168,7 +1471,35 @@ fn show_setup_needed(tui: &mut Tui) {
     });
 }
 
+fn select_next_config(
+    tui: &mut Tui,
+    config: &mut chimera_config::Config,
+    pending: &mut Option<chimera_config::Config>,
+    selected: chimera_config::Config,
+    running: bool,
+    scope: &str,
+) {
+    if running {
+        let model = selected.provider.model.clone();
+        *pending = Some(selected);
+        tui.notice(&format!("{model} selected for {scope}. Current work keeps its model; this choice starts with the next request."));
+    } else {
+        *config = selected;
+        tui.status.model = config.provider.model.clone();
+        tui.status.provider = config.provider.name.clone();
+        // The limit in use belongs to the model, so a new choice clears both
+        // the chat's /context setting and whatever the service reported before.
+        tui.status.context_window = None;
+        tui.status.detected_window = None;
+        tui.notice(&format!(
+            "{} is ready for {scope}. Your draft is ready to send.",
+            config.provider.model
+        ));
+    }
+}
+
 /// Report a saved default model, naming any override this process keeps using.
+#[cfg(test)]
 fn model_saved_message(config: &chimera_config::Config, provider: &str, chosen: &str) -> String {
     if config.provider.model == chosen {
         format!(
@@ -1246,6 +1577,24 @@ async fn run_screen(
     )> = None;
     let mut connections = crate::connect::Connections::default();
     let mut models = crate::models::Models::default();
+    models.set_project_root(root.clone());
+    if let Err(error) = models.apply_project(&mut config) {
+        tui.notice(&format!(
+            "Project model choice could not be loaded: {error}. Use /models to choose again."
+        ));
+    }
+    if let Ok(effective) = settings.accept(Ok(config.clone())) {
+        config = effective;
+    }
+    tui.status.model = config.provider.model.clone();
+    tui.status.provider = config.provider.name.clone();
+    let mut workspace = crate::workspace::Workspace::default();
+    let mut pending_config: Option<chimera_config::Config> = None;
+    let mut completion_paths = crate::workspace::known_paths(&root);
+    tui.input.set_completion_context(
+        vec![config.provider.model.clone()],
+        completion_paths.clone(),
+    );
     let mut sessions = crate::sessions::Sessions::default();
     let mut rewind = crate::rewind::Rewind::default();
     let mut permissions = crate::permissions::Permissions::default();
@@ -1276,8 +1625,12 @@ async fn run_screen(
                 jobs.cancel(); review.cancel();
             }
             connections.poll(&mut tui.dialog).await;
+            let model_dialog_before = tui.dialog.as_ref().map(crate::dialog::Dialog::identity);
             models.poll(&mut tui.dialog).await;
+            if model_dialog_before != tui.dialog.as_ref().map(crate::dialog::Dialog::identity) { tui.input.set_completion_context(models.known_models(), completion_paths.clone()); }
             poll_sessions(&root, &mut tui, &mut sessions, &mut session).await;
+            let _ = sessions.take_removed_session(); // Active-session removal is rejected before dispatch above.
+
             tui.poll_history().await;
             rewind.poll(&mut tui.dialog).await;
             permissions.poll(&mut tui.dialog).await;
@@ -1364,8 +1717,14 @@ async fn run_screen(
                     }
                     Err(error) => (format!("{error:#}"), SystemKind::Error),
                 };
-                if kind != SystemKind::Success { tui.queue_paused = true; }
-                tui.status.mode = if tui.plan_mode { "PLAN" } else { "RUN" }.into();
+                if kind != SystemKind::Success {
+                    tui.queue_paused = true;
+                    tui.failed_turn = tui.running_turn.take();
+                } else { tui.failed_turn = None; tui.running_turn = None; }
+                if let Some(next) = pending_config.take() { match settings.accept(Ok(next.clone())) { Ok(selected) => select_next_config(&mut tui, &mut config, &mut pending_config, selected, false, "the next request"), Err(_) => { config = next; show_setup_needed(&mut tui); } } }
+
+                tui.status.mode = if !settings.ready(&config) { "SETUP" } else if tui.plan_mode { "PLAN" } else { "RUN" }.into();
+                let text = if kind != SystemKind::Success { format!("{text}\nYour progress is saved. Use /retry to try this request again, /models to change model, or /new to start fresh.") } else { text };
                 tui.log.push(Message::System { text, kind });
             }
             while let Ok(input) = tui.rx.try_recv() {
@@ -1375,6 +1734,25 @@ async fn run_screen(
                         let Some((text, plan)) = tui.accept_queued(text, plan, origin) else { continue; };
                         queued_mode = Some(plan);
                         text
+                    },
+                    TuiEvent::DialogAction(action, _) if action.starts_with("history:restore:") => {
+                        if let Some(text) = action.strip_prefix("history:restore:") { tui.input.set_buffer(text); tui.dialog = None; tui.notice("Previous request restored to your draft. Edit it or press Enter to send."); }
+                        continue;
+                    },
+                    TuiEvent::DialogAction(action, values) if action.starts_with("workspace:") => {
+                        if let Some(path) = workspace.selected_open_path(&action) {
+                            match crate::editor::suspend_and_open(&mut terminal, &config, &root, &path) {
+                                Ok(message) => tui.notice(&message),
+                                Err(error) => tui.notice(&format!("Could not open the file: {error}. Your draft is unchanged; configure EDITOR or use /open again.")),
+                            }
+                            tui.dialog = None;
+                        } else {
+                            match workspace.action(&action, &values, &root, &mut tui.dialog) {
+                                Ok(Some(message)) => tui.notice(&message), Ok(None) => {},
+                                Err(error) => { if let Some(dialog) = &mut tui.dialog { dialog.note = format!("{error}. Choose another file or press Esc to return to your draft."); } else { tui.notice(&error.to_string()); } },
+                            }
+                        }
+                        continue;
                     },
                     TuiEvent::DialogAction(action, values) if action.starts_with("transcript:") || action.starts_with("queue:") => {
                         if let Err(error) = tui.transcript_action(&action, &values) { tui.notice(&format!("Could not open transcript: {error}")); } continue;
@@ -1407,37 +1785,31 @@ async fn run_screen(
                         review.cancel();
                         continue;
                     },
-                    TuiEvent::DialogAction(action, _values) if action.starts_with("models:") => {
-                        match models.action(&action, &config, &mut tui.dialog).await {
+                    TuiEvent::DialogAction(action, values) if action.starts_with("models:") => {
+                        match models.action_values(&action, &values, pending_config.as_ref().unwrap_or(&config), &mut tui.dialog).await {
                             Ok(Some(saved)) => {
+                                let label = models.last_scope().label();
                                 let chosen = saved.provider.model.clone();
-                                let provider = saved.provider.name.clone();
-                                match settings.load() {
-                                    Ok(loaded) => {
-                                        config = loaded;
-                                        if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
-                                tui.status.model = config.provider.model.clone();
-                                        tui.status.provider = config.provider.name.clone();
-                                        tui.status.mode = if tui.plan_mode { "PLAN" } else { "RUN" }.into();
-                                        tui.log.push(Message::System { text: model_saved_message(&config, &provider, &chosen), kind: SystemKind::Success });
-                                    }
-                                    Err(_) => tui.log.push(Message::System { text: "The model choice was saved, but settings could not be read back. Fix the settings file, then use /reload.".into(), kind: SystemKind::Warning }),
+                                match settings.accept(Ok(saved)) {
+                                    Ok(selected) => { let effective = selected.provider.model.clone(); select_next_config(&mut tui, &mut config, &mut pending_config, selected, active.is_some(), label); if chosen != effective { tui.notice(&format!("{chosen} was saved for {label}; this process uses its explicit {effective} override.")); } },
+                                    Err(_) => tui.notice("The model choice could not be used. Your current model is kept; use /connect to review the service."),
                                 }
+                                tui.input.set_completion_context(models.known_models(), completion_paths.clone());
                             },
                             Ok(None) => {},
                             Err(error) => if let Some(dialog) = &mut tui.dialog { dialog.note = error.to_string(); }
                         }
                         continue;
                     },
-                    TuiEvent::DialogAction(action, _values) if action.starts_with("sessions:") => {
+                    TuiEvent::DialogAction(action, values) if action.starts_with("sessions:") => {
                         if !tui.allow_session_action(&action) { continue; }
-                        let archive_id = action.strip_prefix("sessions:delete-confirm:").or_else(|| action.strip_prefix("sessions:delete:"));
+                        let archive_id = action.strip_prefix("sessions:delete-confirm:").or_else(|| action.strip_prefix("sessions:delete:")).or_else(|| action.strip_prefix("sessions:quarantine-confirm:")).or_else(|| action.strip_prefix("sessions:quarantine:"));
                         if archive_id.is_some_and(|id| session.as_ref().is_some_and(|current| current.id.to_string() == id)) {
                             tui.dialog = None;
-                            tui.notice("This conversation is open. Use /new before archiving it.");
+                            tui.notice("This conversation is open. Use /new before archiving or removing it; its messages remain unchanged.");
                             continue;
                         }
-                        match sessions.action(&action, &mut tui.dialog).await {
+                        match sessions.action_values(&action, &values, &mut tui.dialog).await {
                             Ok(Some(resumed)) => {
                                 tui.show_session(&root, &resumed);
                                 session = Some(resumed);
@@ -1514,14 +1886,14 @@ async fn run_screen(
                         continue;
                     },
                     TuiEvent::DialogAction(action, values) => {
-                        match connections.action(&action, &values, &config, &mut tui.dialog).await {
+                        match connections.action(&action, &values, pending_config.as_ref().unwrap_or(&config), &mut tui.dialog).await {
                             Ok(Some(saved)) => {
-                                config = settings.accept(Ok(saved))?;
-                                if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
-                                tui.status.model = config.provider.model.clone();
-                                tui.status.provider = config.provider.name.clone();
-                                tui.status.mode = if tui.plan_mode { "PLAN" } else { "RUN" }.into();
-                                tui.log.push(Message::System { text: format!("Connected to {}. {} is saved as your default model. Your draft is ready to send.", config.provider.name, config.provider.model), kind: SystemKind::Success });
+                                match settings.accept(Ok(saved.clone())) {
+                                    Ok(selected) => select_next_config(&mut tui, &mut config, &mut pending_config, selected, active.is_some(), "the next request"),
+                                    Err(_) => { if active.is_some() { pending_config = Some(saved); tui.notice("Connection settings saved. Current work continues; the next request needs /connect."); } else { config = saved; show_setup_needed(&mut tui); } },
+                                }
+                                tui.input.set_completion_context(vec![config.provider.model.clone()], completion_paths.clone());
+                                if let Some(name) = action.strip_prefix("connect:remove-confirm:") { tui.notice(&format!("Connection {name} was removed from saved choices. A private recovery copy keeps the previous settings; no external account was deleted. Use /connect to add another service.")); }
                             },
                             Ok(None) => {},
                             Err(error) => if let Some(dialog) = &mut tui.dialog { dialog.note = error.to_string(); }
@@ -1557,7 +1929,29 @@ async fn run_screen(
                     "/search" => { if argument.is_empty() { tui.search_form(); } else { if let Err(error) = tui.search(argument) { tui.notice(&format!("Could not search: {error}")); } } continue; }
                     "/tools-view" => { tui.tools_view(); continue; }
                     "/load-older" => { if let Err(error) = tui.load_older() { tui.notice(&format!("Could not open earlier output: {error}")); } continue; }
-                    "/latest" => { tui.cancel_history(); tui.dialog = None; tui.history_view = None; tui.history_page = 0; tui.history_cursor = None; continue; }
+                    "/latest" => { tui.latest(); continue; }
+                    "/history" => { tui.history_picker(argument); continue; }
+                    "/files" => {
+                        completion_paths = crate::workspace::known_paths(&root);
+                        tui.input.set_completion_context(models.known_models(), completion_paths.clone());
+                        let result = if argument.trim().is_empty() { workspace.open(&root) } else { workspace.preview_path(&root, std::path::Path::new(argument.trim())) };
+                        match result { Ok(dialog) => tui.dialog = Some(dialog), Err(error) => tui.notice(&format!("Could not browse project files: {error}. Your draft is unchanged.")) } continue;
+                    }
+                    "/copy" => { tui.dialog = Some(workspace.copy_dialog(tui.history_view.as_ref().unwrap_or(&tui.log).messages.iter())); continue; }
+                    "/open" => {
+                        if !argument.trim().is_empty() {
+                            match crate::editor::suspend_and_open(&mut terminal, &config, &root, std::path::Path::new(argument.trim())) { Ok(message) => tui.notice(&message), Err(error) => tui.notice(&format!("Could not open file: {error}. Configure EDITOR or choose another path with /open.")) }
+                        } else {
+                            let paths = crate::workspace::known_paths(&root);
+                            let output = tui.log.messages.iter().filter(|m| !matches!(m, Message::User { .. })).map(Message::plain_text).collect::<Vec<_>>().join("\n");
+                            let mentioned: Vec<String> = paths.into_iter().filter(|path| output.contains(path)).collect();
+                            match workspace.open_files(&root, &mentioned) { Ok(dialog) => tui.dialog = Some(dialog), Err(error) => tui.notice(&format!("Could not list files: {error}. Your draft is unchanged.")) }
+                        }
+                        continue;
+                    }
+                    "/retry" => {
+                        if let Some((request, saved_plan)) = tui.retry_request() { plan = saved_plan; request } else { continue; }
+                    }
                     "/queue" => { tui.queue_command(argument); continue; }
                     "/context" => {
                         if argument.trim() == "unknown" { tui.status.context_window = None; }
@@ -1589,8 +1983,7 @@ async fn run_screen(
                         continue;
                     }
                     "/setup" | "/connect" => {
-                        if active.is_some() { tui.log.push(Message::System { text: "Finish or cancel the current request before connecting a provider.".into(), kind: SystemKind::Warning }); }
-                        else { tui.dialog = Some(connections.open(&config)); }
+                        tui.dialog = Some(connections.open(pending_config.as_ref().unwrap_or(&config)));
                         continue;
                     }
                     "/reload" => {
@@ -1600,6 +1993,8 @@ async fn run_screen(
                             match settings.load() {
                                 Ok(loaded) => {
                                     config = loaded;
+                                    if let Err(error) = models.apply_project(&mut config) { tui.notice(&format!("Project model choice could not be read: {error}. Use /models to choose again.")); }
+                                    match settings.accept(Ok(config.clone())) { Ok(effective) => config = effective, Err(_) => { show_setup_needed(&mut tui); continue; } }
                                     tui.styles = crate::theme::styles_for_theme(&config.ui.theme);
                                     if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
@@ -1618,12 +2013,12 @@ async fn run_screen(
                     }
                     "/model" => {
                         if argument.is_empty() { tui.log.push(Message::System { text: format!("Current model: {}. Use /models to list this service's models and save a default.", config.provider.model), kind: SystemKind::Info }); }
-                        else if active.is_some() { tui.log.push(Message::System { text: "Cancel or finish the current request before changing the model.".into(), kind: SystemKind::Warning }); }
                         else if !settings.ready(&config) { show_setup_needed(&mut tui); }
                         else {
                             let mut changed = config.clone();
                             changed.provider.model = argument.trim().into();
                             if changed.validate().is_ok() {
+                                if active.is_some() { pending_config = Some(changed); tui.notice("Model selected for the next request. Current work keeps its existing model."); continue; }
                                 config = changed;
                                 if tui.status.model != config.provider.model { tui.status.context_window = None; tui.status.detected_window = None; }
                                 tui.status.model = config.provider.model.clone();
@@ -1633,9 +2028,8 @@ async fn run_screen(
                         continue;
                     }
                     "/models" => {
-                        if active.is_some() { tui.log.push(Message::System { text: "Cancel or finish the current request before changing the model.".into(), kind: SystemKind::Warning }); }
-                        else if !settings.ready(&config) { show_setup_needed(&mut tui); }
-                        else { tui.dialog = Some(models.open(&config)); }
+                        if !settings.ready(&config) { show_setup_needed(&mut tui); }
+                        else { tui.dialog = Some(models.open(pending_config.as_ref().unwrap_or(&config))); }
                         continue;
                     }
                     "/tools" => {
@@ -1757,8 +2151,12 @@ async fn run_screen(
                     show_setup_needed(&mut tui);
                     continue;
                 }
+                tui.running_turn = Some((objective.clone(), plan));
+                let objective = match workspace.prepare_request_in(&root, &objective) { Ok(request) => request, Err(error) => { tui.input.set_buffer(&unsent); tui.notice(&format!("Request not sent: {error}. Use /files to inspect attachments, then try again.")); continue; } };
                 tui.objective = objective.clone();
                 tui.status.mode = if plan { "PLAN" } else { "RUN" }.into();
+                let attachment_names = workspace.attachment_names();
+                if !attachment_names.is_empty() { tui.notice(&format!("Attached files included in this request: {}. Use /files to review or detach them for later requests.", attachment_names.join(", "))); }
                 tui.log.push(Message::User { text: objective.clone() });
                 tui.status.running = true;
                 // Clock the spinner and elapsed readout from submit, not from
@@ -1821,19 +2219,38 @@ async fn run_screen(
             terminal.draw(|frame| tui.render(frame))?;
             if event::poll(Duration::from_millis(1))? {
                 match event::read()? {
-                    Event::Key(key) => tui.handle_key(key),
-                    Event::Paste(text) => if let Some(dialog) = &mut tui.dialog { dialog.paste(&text); } else { for character in text.chars() { tui.input.insert_char(character); } },
-                    Event::Mouse(mouse) if !tui.show_help && tui.dialog.is_none() => {
+                    Event::Key(key) => {
+                        if key.code == KeyCode::Esc {
+                            if let Some(dialog) = &tui.dialog {
+                                if let Some(previous) = connections.back(dialog, &config) { tui.dialog = Some(previous); continue; }
+                            }
+                        }
+                        tui.handle_key(key);
+                        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) || (key.modifiers.contains(KeyModifiers::SHIFT) && matches!(key.code, KeyCode::Up | KeyCode::Down)) {
+                            let up = matches!(key.code, KeyCode::PageUp | KeyCode::Up);
+                            // The key already scrolled; this loads the adjacent older page at its boundary.
+                            if tui.dialog.is_none() { tui.scroll_transcript(up, 0); }
+                        }
+                    },
+                    Event::Paste(text) => if let Some(dialog) = &mut tui.dialog { dialog.paste(&text); } else if !tui.input.insert_text(&text) { let message = tui.input.notice.clone().unwrap_or_else(|| "Paste was not inserted; your draft is unchanged. Attach a file with /files instead.".into()); tui.notice(&message); },
+                    Event::Mouse(mouse) if !tui.show_help => {
+                        if let Some(dialog) = &mut tui.dialog {
+                            let outcome = dialog.mouse(mouse, ratatui::layout::Rect::new(0, 0, tui.width as u16, tui.height as u16));
+                            match outcome {
+                                crate::dialog::Outcome::Action(action, values) => { let _ = tui.tx.try_send(TuiEvent::DialogAction(action, values)); },
+                                crate::dialog::Outcome::Close => { tui.dialog = None; let _ = tui.tx.try_send(TuiEvent::DialogClosed); },
+                                crate::dialog::Outcome::Stay => {},
+                            }
+                            continue;
+                        }
+                        let suggestion_area = chat::suggestions_area_for_input(ratatui::layout::Rect::new(0, 0, tui.width as u16, tui.height as u16), &tui.input);
+                        if tui.input.mouse_suggestions(mouse, suggestion_area) { continue; }
                         match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                let limit = tui.scroll_limit();
-                                tui.view_log_mut().scroll_up(limit);
+                                tui.scroll_transcript(true, 1);
                             }
                             MouseEventKind::ScrollDown => {
-                                let limit = tui.scroll_limit();
-                                let log = tui.view_log_mut();
-                                log.scroll_offset = log.scroll_offset.min(limit);
-                                log.scroll_down();
+                                tui.scroll_transcript(false, 1);
                             }
                             _ => {}
                         }
@@ -1903,7 +2320,13 @@ mod tests {
             .unwrap_err();
         assert!(!error.to_string().contains("secret-sentinel"));
         assert!(!state.ready(&valid));
-        assert!(state.accept(Ok(chimera_config::Config::default())).is_err());
+        // A fresh default that cannot run must be refused. Derive the case from
+        // the default and invalidate one required field: whether a default
+        // provider happens to look configured depends on ambient API keys, so
+        // keying the assertion to that would test the environment, not the app.
+        let mut unusable = chimera_config::Config::default();
+        unusable.provider.max_tokens = 0;
+        assert!(state.accept(Ok(unusable)).is_err());
         assert!(!state.ready(&valid));
         let recovered = state.accept(Ok(local)).unwrap();
         assert!(state.ready(&recovered));
@@ -1948,7 +2371,8 @@ mod tests {
         for c in "long draft 世界".chars() {
             tui.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
-        // Ctrl+E is the familiar end-of-line shortcut and must not open the editor.
+        // Ctrl+G is the editor control (help.rs); Ctrl+E remains line-end, the
+        // familiar end-of-line shortcut, and must not open the editor.
         tui.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
         assert!(tui.rx.try_recv().is_err());
         tui.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
@@ -1994,8 +2418,11 @@ mod tests {
         }
         tui.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(tui.input.suggestion_sel, Some(0));
+        // Down highlights the first offered match; the catalog order decides
+        // which command that is, so derive it rather than pinning one name.
+        let first = tui.input.suggestion_commands[0].clone();
         tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(tui.input.text(), "/setup ");
+        assert_eq!(tui.input.text(), first);
         assert!(
             tui.rx.try_recv().is_err(),
             "Enter with a selection must complete, not submit"
@@ -2245,5 +2672,209 @@ mod tests {
         let message = model_saved_message(&config, "Local", "chosen");
         assert!(message.contains("chosen is saved as your default model for Local"));
         assert!(message.contains("keeps using pinned until CHIMERA is restarted"));
+    }
+}
+
+#[cfg(test)]
+mod human_workflow_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    fn screen(tui: &Tui) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| tui.render(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+    fn tui() -> Tui {
+        Tui::new(String::new(), "original-model".into(), "service".into())
+    }
+
+    /// WHAT: choose the next model while work is running, then finish that request.
+    /// WHY: users must prepare later work without changing a running request.
+    /// PASS: current model stays visible while waiting; next choice becomes effective afterwards.
+    #[test]
+    fn ux_r10_next_model_waits_for_running_request() {
+        let mut tui = tui();
+        let mut config = chimera_config::Config::default();
+        config.provider.model = "original-model".into();
+        let mut chosen = config.clone();
+        chosen.provider.model = "next-model".into();
+        let mut pending = None;
+        tui.status.running = true;
+        select_next_config(
+            &mut tui,
+            &mut config,
+            &mut pending,
+            chosen,
+            true,
+            "this chat",
+        );
+        assert_eq!(config.provider.model, "original-model");
+        assert!(screen(&tui).contains("next request"));
+        tui.status.running = false;
+        let ready = pending.take().unwrap();
+        select_next_config(
+            &mut tui,
+            &mut config,
+            &mut pending,
+            ready,
+            false,
+            "this chat",
+        );
+        assert_eq!(config.provider.model, "next-model");
+        assert!(screen(&tui).contains("next-model"));
+    }
+
+    /// WHAT: return to latest after detaching from live output and opening history.
+    /// WHY: the newest answer must be visible and continue following.
+    /// PASS: history closes, scroll is zero, following is true and newest text is rendered.
+    #[test]
+    fn ux_r11_latest_restores_live_following() {
+        let mut tui = tui();
+        for i in 0..50 {
+            tui.log.push(Message::User {
+                text: format!("old row {i}"),
+            });
+        }
+        tui.log.follow = false;
+        tui.log.scroll_offset = 30;
+        tui.history_view = Some(MessageLog::new(2));
+        tui.log.push(Message::Assistant {
+            text: "newest answer marker".into(),
+            streaming: false,
+        });
+        tui.latest();
+        assert!(tui.history_view.is_none() && tui.log.follow && tui.log.scroll_offset == 0);
+        assert!(screen(&tui).contains("newest answer marker"));
+    }
+
+    /// WHAT: recover the exact failed input through the Retry control.
+    /// WHY: a transient failure must not require reconstructing a request.
+    /// PASS: retry preserves text and mode, explains the next action and does not alter the draft.
+    #[test]
+    fn ux_r15_retry_retains_exact_failed_request_and_mode() {
+        let mut tui = tui();
+        tui.input.set_buffer("keep draft");
+        tui.failed_turn = Some(("explain compiler error café".into(), true));
+        let retry = tui.retry_request().unwrap();
+        assert_eq!(retry, ("explain compiler error café".into(), true));
+        assert_eq!(tui.input.buffer, "keep draft");
+        assert!(screen(&tui).contains("Retrying the failed request"));
+        tui.status.running = true;
+        assert!(tui.retry_request().is_none());
+    }
+
+    /// WHAT: reorder and remove waiting requests using their queue controls.
+    /// WHY: users must correct the plan before background work starts.
+    /// PASS: chosen order changes, removal sends nothing and removed text remains recoverable.
+    #[test]
+    fn ux_r16_queue_controls_reorder_and_recover_removed_input() {
+        let mut tui = tui();
+        assert!(tui.enqueue("first".into(), false));
+        assert!(tui.enqueue("second".into(), true));
+        tui.queue_command("");
+        tui.transcript_action("queue:item:1", &[]).unwrap();
+        let visible = screen(&tui);
+        assert!(visible.contains("Move earlier") && visible.contains("Remove from queue"));
+        tui.transcript_action("queue:up:1", &[]).unwrap();
+        assert_eq!(tui.queued[0].0, "second");
+        tui.transcript_action("queue:remove:0", &[]).unwrap();
+        assert_eq!(tui.queued.len(), 1);
+        assert_eq!(tui.input.search_history("second"), vec!["second"]);
+        assert!(tui.rx.try_recv().is_err());
+    }
+
+    /// WHAT: search conversation, inspect highlighted hits, go next and jump to context.
+    /// WHY: users must locate an earlier decision rather than read a text dump.
+    /// PASS: result controls render, next selects another hit and Jump displays matching context.
+    #[test]
+    fn ux_r24_search_hits_have_navigation_highlight_and_context() {
+        let mut tui = tui();
+        tui.search_query = "needle".into();
+        tui.search_hits = vec![
+            (
+                0,
+                Message::User {
+                    text: "first needle".into(),
+                },
+            ),
+            (
+                1,
+                Message::Assistant {
+                    text: "second NEEDLE".into(),
+                    streaming: false,
+                },
+            ),
+        ];
+        tui.log.push(Message::User {
+            text: "first needle".into(),
+        });
+        tui.search_results();
+        assert!(screen(&tui).contains("2 matches"));
+        tui.transcript_action("transcript:hit:0", &[]).unwrap();
+        let dialog = tui.dialog.as_mut().unwrap();
+        dialog.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(screen(&tui).contains("Next match"));
+        let outcome = tui
+            .dialog
+            .as_mut()
+            .unwrap()
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let crate::dialog::Outcome::Action(action, values) = outcome {
+            tui.transcript_action(&action, &values).unwrap();
+        } else {
+            panic!("PASS only when Next activates the following match");
+        }
+        assert!(screen(&tui).contains("second NEEDLE"));
+        tui.transcript_action("transcript:jump:1", &[]).unwrap();
+        assert!(tui.dialog.is_none());
+        assert!(screen(&tui).contains("second NEEDLE"));
+    }
+
+    /// WHAT: scroll beyond retained live messages without a paging command.
+    /// WHY: normal scrollback must reach earlier work and return to live output.
+    /// PASS: upward scrolling fetches old output and downward scrolling returns to following.
+    #[tokio::test]
+    async fn ux_r25_scroll_fetches_adjacent_history_without_commands() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/2026-11-14-human-workflows/tmp")
+            .join(format!("history-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tui = tui();
+        tui.attach_scrollback(&root);
+        for i in 0..150 {
+            tui.log.push(Message::User {
+                text: format!("history row {i:03}"),
+            });
+        }
+        let limit = tui.scroll_limit();
+        tui.log.scroll_offset = limit;
+        tui.log.follow = false;
+        tui.scroll_transcript(true, 1);
+        for _ in 0..200 {
+            tui.poll_history().await;
+            if tui.history_job.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            tui.history_view.is_some(),
+            "PASS only when scroll loads old output without /load-older"
+        );
+        assert!(tui
+            .history_view
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.plain_text().contains("history row 000")));
+        tui.scroll_transcript(false, 10000);
+        assert!(tui.history_view.is_none() && tui.log.follow);
     }
 }

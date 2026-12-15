@@ -343,21 +343,46 @@ fn diff_lines(result: &str, styles: &Styles) -> Vec<Line<'static>> {
     lines
 }
 
-/// Word-wrap text to a max character width.
+/// Word-wrap text to a max character width. A word longer than one line is
+/// split so no line can exceed the width; ordinary text breaks between words
+/// so phrases stay readable and searchable on the rendered screen.
 fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(1);
     let mut result = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         let mut columns = 0;
-        for c in paragraph.chars() {
-            let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-            if columns + width > max_width && !line.is_empty() {
+        for word in paragraph.split(' ') {
+            let word_width: usize = word
+                .chars()
+                .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+                .sum();
+            if !line.is_empty() && columns + 1 + word_width > max_width {
                 result.push(std::mem::take(&mut line));
                 columns = 0;
             }
-            line.push(c);
-            columns += width;
+            if line.is_empty() {
+                // A single word wider than the line must still be broken; the
+                // character loop only runs for that long-word case.
+                if word_width > max_width {
+                    for c in word.chars() {
+                        let width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                        if columns + width > max_width && !line.is_empty() {
+                            result.push(std::mem::take(&mut line));
+                            columns = 0;
+                        }
+                        line.push(c);
+                        columns += width;
+                    }
+                } else {
+                    line.push_str(word);
+                    columns = word_width;
+                }
+            } else {
+                line.push(' ');
+                line.push_str(word);
+                columns += 1 + word_width;
+            }
         }
         result.push(line);
     }

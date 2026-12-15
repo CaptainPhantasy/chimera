@@ -23,7 +23,7 @@ pub fn render(
     _width_hint: usize,
 ) {
     let area = f.area();
-    let regions = chat_areas(area, !input.suggestions.is_empty());
+    let regions = chat_areas_for_input(area, input);
     f.render_widget(
         Block::default().style(Style::default().bg(styles.palette.bg)),
         area,
@@ -52,16 +52,57 @@ pub fn render(
     }
 }
 
-/// Header, conversation, status, input, suggestions, and keyboard hint.
+/// Fixed-height geometry retained for earlier layout regression cases.
+#[cfg(test)]
 fn chat_areas(area: Rect, show_suggestions: bool) -> [Rect; 6] {
-    let input = if area.height >= 16 {
-        5
+    layout_areas(
+        area,
+        show_suggestions,
+        if area.height >= 16 {
+            5
+        } else {
+            area.height.min(3)
+        },
+    )
+}
+
+fn chat_areas_for_input(area: Rect, input: &InputBar) -> [Rect; 6] {
+    let show_suggestions = !input.suggestions.is_empty();
+    // Compact stacks a single-line identity and short choices; medium keeps full controls.
+    // Wide keeps the transcript full width and puts choices beside the composer.
+    let side_choices = area.width >= 120 && area.height >= 16 && show_suggestions;
+    let composer_width = if side_choices {
+        (u32::from(area.width) * 2 / 3) as u16
     } else {
-        area.height.min(3)
+        area.width
     };
+    let maximum = if area.width < 60 {
+        area.height / 2
+    } else if area.width < 120 {
+        area.height / 3
+    } else {
+        area.height / 4
+    };
+    let mut height = input.desired_height(composer_width, maximum.max(3).min(area.height));
+    if side_choices {
+        height = height.max(7).min(area.height.saturating_sub(5));
+    }
+    let mut regions = layout_areas(area, show_suggestions && !side_choices, height);
+    if side_choices {
+        let panels = Layout::horizontal([Constraint::Length(composer_width), Constraint::Min(0)])
+            .areas::<2>(regions[3]);
+        regions[3] = panels[0];
+        regions[4] = panels[1];
+    }
+    regions
+}
+
+fn layout_areas(area: Rect, show_suggestions: bool, input: u16) -> [Rect; 6] {
     let status = u16::from(area.height > input);
     let footer = u16::from(area.height >= 8);
-    let header = if area.height >= 10 {
+    let header = if area.width < 60 {
+        u16::from(area.height >= 6)
+    } else if area.height >= 10 {
         2
     } else {
         u16::from(area.height >= 6)
@@ -69,7 +110,9 @@ fn chat_areas(area: Rect, show_suggestions: bool) -> [Rect; 6] {
     let spare = area.height.saturating_sub(input + status + footer + header);
     // Suggestions get a border and at least one entry only when three conversation rows remain.
     let suggestions = if show_suggestions && spare >= 6 {
-        spare.saturating_sub(3).min(7)
+        spare
+            .saturating_sub(3)
+            .min(if area.width < 60 { 4 } else { 7 })
     } else {
         0
     };
@@ -84,9 +127,19 @@ fn chat_areas(area: Rect, show_suggestions: bool) -> [Rect; 6] {
     .areas(area)
 }
 
-/// Share the exact conversation rectangle with scroll calculations.
-pub(crate) fn message_area(area: Rect, show_suggestions: bool) -> Rect {
-    chat_areas(area, show_suggestions)[1]
+/// Dynamic message geometry used by the live runner's scrolling calculations.
+pub(crate) fn message_area_for_input(area: Rect, input: &InputBar) -> Rect {
+    chat_areas_for_input(area, input)[1]
+}
+
+/// Actual composer geometry for cursor navigation before drawing a preview clone.
+pub(crate) fn input_area_for_input(area: Rect, input: &InputBar) -> Rect {
+    chat_areas_for_input(area, input)[3]
+}
+
+/// Suggestion geometry shared by rendering and pointer hit-testing.
+pub(crate) fn suggestions_area_for_input(area: Rect, input: &InputBar) -> Rect {
+    chat_areas_for_input(area, input)[4]
 }
 
 fn render_header(f: &mut Frame, styles: &Styles, area: Rect, objective: &str, info: &StatusInfo) {
@@ -206,6 +259,17 @@ fn render_footer(f: &mut Frame, styles: &Styles, area: Rect) {
         return;
     }
     let width = usize::from(area.width);
+    if area.width < 60 {
+        let text = if area.width >= 35 {
+            "Enter send · F1 help · Ctrl+C stop"
+        } else if area.width >= 20 {
+            "F1 help · Ctrl+C stop"
+        } else {
+            "F1 help"
+        };
+        f.render_widget(Paragraph::new(text).style(styles.text_subtle()), area);
+        return;
+    }
     let text = [
         "Enter send · Alt+Enter new line · F1 help · Ctrl+C stop · Ctrl+Q quit",
         "Enter send · F1 help · Ctrl+C stop · Ctrl+Q quit",
@@ -303,7 +367,8 @@ mod tests {
             streaming: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
-        let area = message_area(Rect::new(0, 0, 60, 20), false);
+        // Measure the same rectangle the live renderer uses for the transcript.
+        let area = message_area_for_input(Rect::new(0, 0, 60, 20), &InputBar::default());
         terminal
             .draw(|f| {
                 render(
@@ -427,5 +492,100 @@ mod tests {
         assert!(text.contains("saved evidence"));
         assert!(text.contains("Answer content"));
         assert!(!text.contains("What are we working on?"));
+    }
+}
+
+#[cfg(test)]
+mod human_workflow_tests {
+    use super::*;
+    /// WHAT: compose a long unbroken instruction in compact, medium and wide terminals.
+    /// WHY: the whole draft must remain readable and the cursor visible without horizontal scrolling.
+    /// PASS: the composer grows, the visible text wraps and its cursor stays inside the input.
+    #[test]
+    fn ux_r12_composer_grows_and_soft_wraps() {
+        for (width, height) in [(44, 30), (90, 36), (140, 48)] {
+            let mut input = InputBar::new();
+            let short = chat_areas_for_input(Rect::new(0, 0, width, height), &input)[3].height;
+            input.insert_text(&"abcdefghij ".repeat(30));
+            let regions = chat_areas_for_input(Rect::new(0, 0, width, height), &input);
+            assert!(regions[3].height > short);
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            input.remember_render_width(regions[3]);
+            let visible_input = input.clone();
+            terminal
+                .draw(|frame| visible_input.render(frame, regions[3], &Styles::dark(), "Message"))
+                .unwrap();
+            let original_draft = input.text().to_owned();
+            let original_cursor = input.cursor;
+            assert!(
+                input.cursor_up(),
+                "Up must move within a soft-wrapped paragraph"
+            );
+            assert!(input.cursor < original_cursor);
+            assert!(
+                input.cursor_down(),
+                "Down must return within that paragraph"
+            );
+            assert_eq!(input.cursor, original_cursor);
+            assert_eq!(input.text(), original_draft);
+            let cursor = terminal.get_cursor_position().unwrap();
+            assert!(cursor.x >= regions[3].x && cursor.x < regions[3].right());
+            assert!(cursor.y >= regions[3].y && cursor.y < regions[3].bottom());
+            let buffer = terminal.backend().buffer();
+            let text_rows = (regions[3].y + 1..regions[3].bottom() - 1)
+                .filter(|&y| {
+                    (regions[3].x + 1..regions[3].right() - 1)
+                        .any(|x| buffer[(x, y)].symbol() == "a")
+                })
+                .count();
+            assert!(
+                text_rows > 1,
+                "wrapped instruction must be visible on several rows"
+            );
+            input.set_buffer("/");
+            let choices = chat_areas_for_input(Rect::new(0, 0, width, height), &input);
+            if width < 60 {
+                assert_eq!(choices[0].height, 1, "compact identity stays on one line");
+                assert!(
+                    choices[4].y >= choices[3].bottom(),
+                    "compact choices stack below the draft"
+                );
+                assert!(
+                    choices[4].height <= 4,
+                    "compact choices reserve transcript space"
+                );
+            } else if width < 120 {
+                assert_eq!(
+                    choices[0].height, 2,
+                    "medium identity separates the header from the transcript"
+                );
+                assert!(
+                    choices[4].y >= choices[3].bottom(),
+                    "medium choices stack below the draft"
+                );
+                assert_eq!(choices[4].width, width);
+                assert_eq!(choices[4].height, 7);
+            } else {
+                assert_eq!(
+                    choices[4].y, choices[3].y,
+                    "wide choices share the composer's row"
+                );
+                assert_eq!(
+                    choices[4].x,
+                    choices[3].right(),
+                    "wide choices sit beside the composer"
+                );
+                assert_eq!(
+                    choices[1].width, width,
+                    "the transcript retains the full screen width"
+                );
+                assert!(choices[3].width < width);
+            }
+            assert_eq!(
+                suggestions_area_for_input(Rect::new(0, 0, width, height), &input),
+                choices[4]
+            );
+        }
     }
 }

@@ -2951,7 +2951,10 @@ mod human_workflow_tests {
         let older = tui.history_view.as_ref().expect("older page must open");
         let older_limit = tui.scroll_limit();
         assert!(
-            older.messages.iter().any(|m| m.plain_text().contains("history row 149")),
+            older
+                .messages
+                .iter()
+                .any(|m| m.plain_text().contains("history row 149")),
             "the first older page must hold the rows adjoining the live log"
         );
         // scroll_offset is the distance from the BOTTOM, so 0 is the bottom.
@@ -2962,7 +2965,10 @@ mod human_workflow_tests {
         // Landing at the bottom means the reader is NOT yet at the oldest row,
         // so the next upward scroll reads WITHIN this page instead of loading
         // the one before it. That is the symptom the finding describes.
-        assert!(older_limit > 0, "the test page must be taller than the viewport");
+        assert!(
+            older_limit > 0,
+            "the test page must be taller than the viewport"
+        );
         tui.scroll_transcript(true, 1);
         assert!(
             tui.history_job.is_none(),
@@ -2976,11 +2982,17 @@ mod human_workflow_tests {
         // Walk to the top of this page; the next upward scroll then opens the
         // oldest page (rows 000..049) at its bottom too.
         tui.scroll_transcript(true, older_limit);
-        assert_eq!(tui.history_view.as_ref().unwrap().scroll_offset, older_limit);
+        assert_eq!(
+            tui.history_view.as_ref().unwrap().scroll_offset,
+            older_limit
+        );
         tui.scroll_transcript(true, 1);
         drain_history(&mut tui).await;
         let oldest = tui.history_view.as_ref().expect("oldest page must open");
-        assert!(oldest.messages.iter().any(|m| m.plain_text().contains("history row 000")));
+        assert!(oldest
+            .messages
+            .iter()
+            .any(|m| m.plain_text().contains("history row 000")));
         assert_eq!(
             oldest.scroll_offset, 0,
             "FAIL: every older page must open at its latest rows"
@@ -2995,7 +3007,10 @@ mod human_workflow_tests {
             panic!("the newer page must open before returning to live output");
         };
         assert!(
-            newer.messages.iter().any(|m| m.plain_text().contains("history row 050")),
+            newer
+                .messages
+                .iter()
+                .any(|m| m.plain_text().contains("history row 050")),
             "the newer page must hold the rows between the oldest page and the live log"
         );
         assert_eq!(
@@ -3004,8 +3019,14 @@ mod human_workflow_tests {
         );
         // From the top of the newer page, one downward scroll stays in page.
         tui.scroll_transcript(false, 1);
-        assert!(tui.history_job.is_none(), "one downward scroll must not leave the newer page");
-        assert_eq!(tui.history_view.as_ref().unwrap().scroll_offset, newer_limit - 1);
+        assert!(
+            tui.history_job.is_none(),
+            "one downward scroll must not leave the newer page"
+        );
+        assert_eq!(
+            tui.history_view.as_ref().unwrap().scroll_offset,
+            newer_limit - 1
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3035,7 +3056,10 @@ mod human_workflow_tests {
     #[test]
     #[ignore]
     fn reviewfix_p1_proof_missing_config_with_env_key_never_runs() {
-        let missing = std::env::temp_dir().join(format!("chimera-p1-proof-missing-{}.json", uuid::Uuid::new_v4()));
+        let missing = std::env::temp_dir().join(format!(
+            "chimera-p1-proof-missing-{}.json",
+            uuid::Uuid::new_v4()
+        ));
         assert!(!missing.exists());
         // Save and restore so the process is left exactly as found.
         let had_config = std::env::var_os("CHIMERA_CONFIG");
@@ -3046,8 +3070,14 @@ mod human_workflow_tests {
             struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
             impl Drop for Restore {
                 fn drop(&mut self) {
-                    match &self.0 { Some(v) => std::env::set_var("CHIMERA_CONFIG", v), None => std::env::remove_var("CHIMERA_CONFIG") }
-                    match &self.1 { Some(v) => std::env::set_var("OPENAI_API_KEY", v), None => std::env::remove_var("OPENAI_API_KEY") }
+                    match &self.0 {
+                        Some(v) => std::env::set_var("CHIMERA_CONFIG", v),
+                        None => std::env::remove_var("CHIMERA_CONFIG"),
+                    }
+                    match &self.1 {
+                        Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                        None => std::env::remove_var("OPENAI_API_KEY"),
+                    }
                 }
             }
             Restore(had_config, had_key)
@@ -3055,7 +3085,10 @@ mod human_workflow_tests {
         // --- The real startup sequence from run_screen ---
         let mut settings = ScreenSettings::new(None);
         let load_result = settings.load();
-        assert!(load_result.is_err(), "the missing config must fail the read");
+        assert!(
+            load_result.is_err(),
+            "the missing config must fail the read"
+        );
         let mut config = load_result.unwrap_or_default();
         assert!(!settings.loaded);
         // Precondition — the trap: once the environment is applied, the
@@ -3063,18 +3096,30 @@ mod human_workflow_tests {
         // did, and it set `loaded = true` too (verified by reproduction).
         let mut trap = config.clone();
         trap.apply_process_environment().unwrap();
-        assert!(trap.validate_credentials().is_ok(), "precondition: OPENAI_API_KEY must make the fallback runnable");
+        assert!(
+            trap.validate_credentials().is_ok(),
+            "precondition: OPENAI_API_KEY must make the fallback runnable"
+        );
         assert_eq!(trap.provider.base_url, "https://api.openai.com/v1");
         // The project choice, then the runner's revalidation through the gate.
         let mut after_project = config.clone();
         after_project.provider.model = "project-model".into();
         config = settings.apply_project_choice(after_project).unwrap();
-        assert!(!settings.loaded, "FAIL: loaded must stay false after a failed read + project choice");
+        assert!(
+            !settings.loaded,
+            "FAIL: loaded must stay false after a failed read + project choice"
+        );
         // The fallback is returned untouched: no environment was re-applied,
         // so no key was smuggled in and the Submit gate refuses the request.
-        assert!(config.provider.api_key.is_empty(), "no key must be applied after a failed read");
+        assert!(
+            config.provider.api_key.is_empty(),
+            "no key must be applied after a failed read"
+        );
         // This is the exact expression at the Submit gate.
-        assert!(!settings.ready(&config), "FAIL: the Submit gate must refuse to launch a request");
+        assert!(
+            !settings.ready(&config),
+            "FAIL: the Submit gate must refuse to launch a request"
+        );
         drop(restore);
     }
 
@@ -3097,7 +3142,9 @@ mod human_workflow_tests {
         let pending_config = Some(connection);
         // The /model handler's edit, through the real code path.
         let changed = model_choice(&config, pending_config.as_ref(), "requested-model");
-        let pending = changed.as_ref().expect("the model choice must produce a pending config");
+        let pending = changed
+            .as_ref()
+            .expect("the model choice must produce a pending config");
         assert_eq!(pending.provider.base_url, "http://chosen.invalid/v1");
         assert_eq!(pending.provider.name, "chosen-service");
         assert_eq!(pending.provider.model, "requested-model");
@@ -3123,7 +3170,9 @@ mod human_workflow_tests {
         let mut settings = ScreenSettings::new(None);
         // The failing read (missing or malformed CHIMERA_CONFIG): the gate
         // must latch and stay latched.
-        assert!(settings.accept(Err(anyhow::anyhow!("missing config"))).is_err());
+        assert!(settings
+            .accept(Err(anyhow::anyhow!("missing config")))
+            .is_err());
         assert!(!settings.loaded);
         // The env fallback the runner holds in `config` after
         // `load().unwrap_or_default()`, with the project choice applied on
